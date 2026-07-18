@@ -2166,9 +2166,9 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
             if (compress_ratio != 4 && compress_ratio != 128) {
                 throw std::runtime_error("DeepSeek V4 unsupported attention compression ratio " + std::to_string(compress_ratio));
             }
-            // The hybrid memory splitter emits one sequence set per ubatch
-            // for compressed DeepSeek V4 attention.
-            GGML_ASSERT(ubatch.n_seqs == 1);
+            // Single-sequence uses the optimized (fast-path) compressed body
+            // below; n_seqs>1 (--parallel N) is routed to the per-stream
+            // fallback branch. Both are handled, so no n_seqs==1 restriction.
         }
 
         ggml_tensor * residual = inpL;
@@ -2216,9 +2216,247 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
 
         if (compress_ratio == 0) {
             ggml_tensor * k_cache = mctx_swa->get_k(ctx0, il);
-            k_cache = ggml_reshape_3d(ctx0, k_cache, n_embd_head_k, 1, k_cache->ne[2]);
+            if (ubatch.n_seqs > 1) {
+                // Multi-sequence (--parallel N): PRESERVE the KV stream axis so
+                // build_attn_mha splits the batch on k->ne[3]==n_streams instead
+                // of flattening it away (the old 3D reshape dropped the stream
+                // axis -> the stream-axis-dropping reshape crash). get_k already
+                // returns [head_dim, n_head_kv==1, n_kv, n_streams]; keep it 4D.
+                k_cache = ggml_reshape_4d(ctx0, k_cache, n_embd_head_k, 1, k_cache->ne[2], k_cache->ne[3]);
+            } else {
+                k_cache = ggml_reshape_3d(ctx0, k_cache, n_embd_head_k, 1, k_cache->ne[2]);
+            }
             cur = build_attn_mha(q, k_cache, k_cache, nullptr, inp_attn->get_kq_mask_swa(),
                     layer.attn_sinks, nullptr, nullptr, kq_scale, il);
+            cb(cur, "kqv_out", il);
+        } else if (ubatch.n_seqs > 1) {
+            // =============================================================
+            // Multi-sequence (--parallel N) compressed attention.
+            // Correctness-first per-stream fallback. Every single-stream fast
+            // path (cs_pair, DSV4_CONSTANT_SHAPE, top-k gather, sparse-FA,
+            // batched-chunk, GPU masks, CUDA-graph-reusable scalar inputs) is
+            // BYPASSED here: each stream runs the plain baked compressor step
+            // over its own token slab against its own dsv4 cache slot and rs
+            // state column, then a per-stream masked attention. MTP is already
+            // disabled when n_parallel>1 (server-context.cpp). Under the
+            // equal-seq hybrid ubatch split the only reachable multi-seq shape
+            // is concurrent single-token decode (n_seq_tokens==1); a pos-0
+            // first token is also handled. A multi-token (n_seq_tokens>1)
+            // non-prefill stream is asserted out rather than mis-handled.
+            // =============================================================
+            const int64_t n_seqs       = ubatch.n_seqs;
+            const int64_t n_seq_tokens = n_tokens / n_seqs;
+            const int64_t state_size   = hparams.n_embd_r();
+            const dsv4_state_layout attn_state_layout = dsv4_make_state_layout(compress_ratio, n_embd_head_k);
+
+            ggml_tensor * prev_kv_state_all = build_rs(inp_rs, inp_rs->mctx->get_r_l(il), state_size, n_seqs);
+            ggml_tensor * prev_sc_state_all = build_rs(inp_rs, inp_rs->mctx->get_s_l(il), state_size, n_seqs);
+
+            ggml_tensor * k_raw_all   = mctx_swa->get_k(ctx0, il);       // [head_dim, 1, n_kv, n_streams]
+            ggml_tensor * raw_mask_all = inp_attn->get_kq_mask_swa();    // [n_kv, n_seq_tokens, 1, n_streams]
+
+            std::vector<ggml_tensor *> outs((size_t) n_seqs, nullptr);
+            for (int s = 0; s < (int) n_seqs; ++s) {
+                const int64_t     tok0      = (int64_t) s * n_seq_tokens;
+                const llama_seq_id seq_id   = ubatch.seq_id[s][0];
+                const llama_pos   first_pos = ubatch.pos ? ubatch.pos[tok0] : 0;
+                const llama_pos   last_pos  = ubatch.pos ? ubatch.pos[tok0 + n_seq_tokens - 1]
+                                                         : (tok0 + n_seq_tokens - 1);
+                const bool        is_prefill_s = (first_pos == 0);
+                const int64_t     rs_head_s = (int64_t) inp_rs->head + s;
+
+                // Per-stream cache-store helpers: write every dst sequence that
+                // shares this stream, return the post-store view of the READ seq.
+                auto store_attn_cache_rows = [&](ggml_tensor * src, int64_t row_start, int64_t n_rows, ggml_tensor * row_idx) -> ggml_tensor * {
+                    ggml_tensor * updated_for_read = nullptr;
+                    for (int32_t is = 0; is < ubatch.n_seq_id[s]; ++is) {
+                        const llama_seq_id dst = ubatch.seq_id[s][is];
+                        ggml_tensor * u = dsv4_store_cache_rows(ctx0, gf, mctx_dsv4->get_dsv4_attn_k(ctx0, il, dst), src, row_start, n_rows, row_idx);
+                        if (dst == seq_id) updated_for_read = u;
+                    }
+                    return updated_for_read;
+                };
+                auto store_index_cache_rows = [&](ggml_tensor * src, int64_t row_start, int64_t n_rows, ggml_tensor * row_idx) -> ggml_tensor * {
+                    ggml_tensor * updated_for_read = nullptr;
+                    for (int32_t is = 0; is < ubatch.n_seq_id[s]; ++is) {
+                        const llama_seq_id dst = ubatch.seq_id[s][is];
+                        ggml_tensor * u = dsv4_store_cache_rows(ctx0, gf, mctx_dsv4->get_dsv4_index_k(ctx0, il, dst), src, row_start, n_rows, row_idx);
+                        if (dst == seq_id) updated_for_read = u;
+                    }
+                    return updated_for_read;
+                };
+
+                // Per-stream token slab (contiguous under the equal-seq split).
+                ggml_tensor * cur_s = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, n_embd, n_seq_tokens,
+                        cur->nb[1], (size_t) tok0 * cur->nb[1]));
+                ggml_tensor * qr_s  = ggml_cont(ctx0, ggml_view_2d(ctx0, qr, qr->ne[0], n_seq_tokens,
+                        qr->nb[1], (size_t) tok0 * qr->nb[1]));
+                ggml_tensor * q_s   = ggml_cont(ctx0, ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_seq_tokens,
+                        q->nb[1], q->nb[2], (size_t) tok0 * q->nb[2]));
+                ggml_tensor * kv_s  = ggml_cont(ctx0, ggml_view_3d(ctx0, kv, kv->ne[0], kv->ne[1], n_seq_tokens,
+                        kv->nb[1], kv->nb[2], (size_t) tok0 * kv->nb[2]));
+                ggml_tensor * pos_s = ggml_view_1d(ctx0, inp_pos, n_seq_tokens, (size_t) tok0 * sizeof(int32_t));
+
+                // Per-stream recurrent-state columns (build_rs output is
+                // [state_size, n_seqs]; column s is this sequence's state).
+                ggml_tensor * prev_kv_col = dsv4_view_state_segment(ctx0, prev_kv_state_all,
+                        (int64_t) s * state_size, attn_state_layout.width, attn_state_layout.rows);
+                ggml_tensor * prev_sc_col = dsv4_view_state_segment(ctx0, prev_sc_state_all,
+                        (int64_t) s * state_size, attn_state_layout.width, attn_state_layout.rows);
+
+                ggml_tensor * k_all_s    = nullptr;
+                ggml_tensor * v_all_s    = nullptr;
+                ggml_tensor * attn_mask_s = nullptr;
+
+                if (is_prefill_s) {
+                    // Store the initial compressor state for this fresh sequence.
+                    dsv4_state_pair st = dsv4_build_compressor_prefill_state(ctx0, cur_s,
+                            layer.attn_compressor_kv, layer.attn_compressor_gate, layer.attn_compressor_ape,
+                            n_embd_head_k, n_seq_tokens, compress_ratio);
+                    dsv4_store_state_segment(ctx0, gf, st.kv,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, 0);
+                    dsv4_store_state_segment(ctx0, gf, st.score, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, 0);
+                    if (compress_ratio == 4) {
+                        dsv4_state_pair ist = dsv4_build_compressor_prefill_state(ctx0, cur_s,
+                                layer.indexer_compressor_kv, layer.indexer_compressor_gate, layer.indexer_compressor_ape,
+                                hparams.indexer_head_size, n_seq_tokens, compress_ratio);
+                        dsv4_store_state_segment(ctx0, gf, ist.kv,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, attn_state_layout.elems);
+                        dsv4_store_state_segment(ctx0, gf, ist.score, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, attn_state_layout.elems);
+                    }
+                    // Multi-seq prefill CHUNKS (n_comp>0) are not reachable under
+                    // the equal-seq split (prefill runs single-seq); refuse them.
+                    GGML_ASSERT((n_seq_tokens / (int64_t) compress_ratio) == 0 &&
+                            "multi-seq prefill chunk (n_comp>0) unsupported under --parallel");
+                    // First token(s) attend only their own raw K (no compressed
+                    // rows yet): mirrors the single-seq is_prefill && n_comp==0 arm.
+                    k_all_s = kv_s;
+                    v_all_s = kv_s;
+                    attn_mask_s = dsv4_gpu_mask_raw_swa(ctx0, n_seq_tokens,
+                            hparams.n_swa > 0 ? (int64_t) hparams.n_swa : n_seq_tokens);
+                } else {
+                    GGML_ASSERT(n_seq_tokens == 1 &&
+                            "multi-seq decode expects 1 token/stream under the equal-seq hybrid split");
+                    const int64_t n_comp_before  = first_pos / compress_ratio;
+                    const int64_t n_comp_visible = (last_pos + 1) / compress_ratio;
+
+                    // Baked (no scalar-input) single-token compressor step: the
+                    // position is folded into the graph, so the graph is not
+                    // reusable across tokens -- acceptable for the correctness
+                    // path (CUDA-graph replay is a single-seq-only optimization).
+                    dsv4_decode_compressor dec = dsv4_build_compressor_decode(ctx0, cur_s,
+                            prev_kv_col, prev_sc_col,
+                            layer.attn_compressor_kv, layer.attn_compressor_gate,
+                            layer.attn_compressor_ape, layer.attn_compressor_norm,
+                            n_embd_head_k, n_rot, last_pos, compress_ratio,
+                            rope_type, rope_cfg, norm_rms_eps,
+                            nullptr, nullptr, nullptr, nullptr);
+                    dsv4_store_state_segment(ctx0, gf, dec.kv_state,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, 0);
+                    dsv4_store_state_segment(ctx0, gf, dec.score_state, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, 0);
+
+                    ggml_tensor * attn_k_cache_stored = nullptr;
+                    if (dec.kv_comp != nullptr) {
+                        dec.kv_comp = ggml_dsv4_fp8_kv_quantize(ctx0, dec.kv_comp, n_rot);
+                        attn_k_cache_stored = store_attn_cache_rows(dec.kv_comp, n_comp_before, n_comp_visible - n_comp_before, nullptr);
+                    }
+
+                    // This stream's raw SWA K slice + raw mask slice (stream axis
+                    // is ne[3] of both tensors).
+                    ggml_tensor * k_raw = ggml_view_4d(ctx0, k_raw_all,
+                            k_raw_all->ne[0], k_raw_all->ne[1], k_raw_all->ne[2], 1,
+                            k_raw_all->nb[1], k_raw_all->nb[2], k_raw_all->nb[3],
+                            (size_t) s * k_raw_all->nb[3]);
+                    k_raw = ggml_reshape_3d(ctx0, ggml_cont(ctx0, k_raw), n_embd_head_k, 1, k_raw_all->ne[2]);
+                    k_all_s = k_raw;
+                    v_all_s = k_raw;
+
+                    ggml_tensor * raw_mask = ggml_view_2d(ctx0, raw_mask_all,
+                            raw_mask_all->ne[0], n_seq_tokens,
+                            raw_mask_all->nb[1], (size_t) s * raw_mask_all->nb[3]);
+                    if (raw_mask->type != GGML_TYPE_F32) {
+                        // get_kq_mask_swa() is F16 under flash-attn; unify on F32
+                        // for the concat with our F32 comp mask (final cast below).
+                        raw_mask = ggml_cast(ctx0, raw_mask, GGML_TYPE_F32);
+                    }
+                    attn_mask_s = raw_mask;
+
+                    if (n_comp_visible > 0) {
+                        ggml_tensor * attn_k_cache = attn_k_cache_stored
+                            ? attn_k_cache_stored
+                            : mctx_dsv4->get_dsv4_attn_k(ctx0, il, seq_id);
+                        ggml_tensor * kv_comp_cache = dsv4_cache_view_3d(ctx0, attn_k_cache, n_comp_visible);
+                        k_all_s = ggml_concat(ctx0, k_raw, kv_comp_cache, 2);
+                        v_all_s = k_all_s;
+
+                        ggml_tensor * comp_mask = nullptr;
+                        if (compress_ratio == 4) {
+                            const dsv4_state_layout index_state_layout = dsv4_make_state_layout(compress_ratio, hparams.indexer_head_size);
+                            ggml_tensor * prev_ikv = dsv4_view_state_segment(ctx0, prev_kv_state_all,
+                                    (int64_t) s * state_size + attn_state_layout.elems, index_state_layout.width, index_state_layout.rows);
+                            ggml_tensor * prev_isc = dsv4_view_state_segment(ctx0, prev_sc_state_all,
+                                    (int64_t) s * state_size + attn_state_layout.elems, index_state_layout.width, index_state_layout.rows);
+
+                            dsv4_decode_compressor idec = dsv4_build_compressor_decode(ctx0, cur_s,
+                                    prev_ikv, prev_isc,
+                                    layer.indexer_compressor_kv, layer.indexer_compressor_gate,
+                                    layer.indexer_compressor_ape, layer.indexer_compressor_norm,
+                                    hparams.indexer_head_size, n_rot, last_pos, compress_ratio,
+                                    rope_type, rope_cfg, norm_rms_eps,
+                                    nullptr, nullptr, nullptr, nullptr);
+                            dsv4_store_state_segment(ctx0, gf, idec.kv_state,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, attn_state_layout.elems);
+                            dsv4_store_state_segment(ctx0, gf, idec.score_state, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, attn_state_layout.elems);
+
+                            ggml_tensor * index_k_cache_stored = nullptr;
+                            if (idec.kv_comp != nullptr) {
+                                index_k_cache_stored = store_index_cache_rows(idec.kv_comp, n_comp_before, n_comp_visible - n_comp_before, nullptr);
+                            }
+
+                            if (n_comp_visible <= hparams.indexer_top_k) {
+                                // Every visible compressed row is a complete chunk
+                                // strictly before this decode token -> all causally
+                                // valid -> an all-zero mask (no top-k needed).
+                                comp_mask = dsv4_new_filled_2d(ctx0, n_comp_visible, n_seq_tokens, 0.0f);
+                            } else {
+                                ggml_tensor * index_cache = dsv4_cache_view_3d(ctx0,
+                                        index_k_cache_stored ? index_k_cache_stored : mctx_dsv4->get_dsv4_index_k(ctx0, il, seq_id),
+                                        n_comp_visible);
+                                index_cache = ggml_reshape_2d(ctx0, index_cache, hparams.indexer_head_size, n_comp_visible);
+                                ggml_tensor * index_scores = dsv4_build_indexer_scores_decode(ctx0,
+                                        cur_s, qr_s, index_cache,
+                                        layer.indexer_attn_q_b, layer.indexer_proj, pos_s,
+                                        hparams.indexer_n_head, hparams.indexer_head_size,
+                                        n_comp_visible, n_rot, rope_type, rope_cfg);
+                                cb(index_scores, "indexer_scores", il);
+                                const int top_k = std::min<int64_t>(hparams.indexer_top_k, n_comp_visible);
+                                ggml_tensor * topk = ggml_argsort_top_k(ctx0, index_scores, top_k);
+                                cb(topk, "indexer_topk", il);
+                                comp_mask = dsv4_build_compressed_mask_from_topk(ctx0, index_scores, topk);
+                            }
+                        } else {
+                            // ratio-128 layers have no indexer: a single decode
+                            // token sees every visible compressed row -> zero mask.
+                            comp_mask = dsv4_new_filled_2d(ctx0, n_comp_visible, n_seq_tokens, 0.0f);
+                        }
+                        attn_mask_s = ggml_concat(ctx0, attn_mask_s, comp_mask, 0);
+                    }
+                }
+
+                if (attn_mask_s->type != GGML_TYPE_F32) {
+                    attn_mask_s = ggml_cast(ctx0, attn_mask_s, GGML_TYPE_F32);
+                }
+                if (cparams.flash_attn && k_all_s == v_all_s) {
+                    dsv4_pad_fattn_width(ctx0, &k_all_s, &attn_mask_s);
+                    v_all_s = k_all_s;
+                }
+                ggml_tensor * mask_cnv = cparams.flash_attn ? ggml_cast(ctx0, attn_mask_s, GGML_TYPE_F16) : attn_mask_s;
+                outs[s] = build_attn_mha(q_s, k_all_s, v_all_s, nullptr, mask_cnv,
+                        layer.attn_sinks, nullptr, nullptr, kq_scale, il);
+            }
+
+            // Recombine the per-stream outputs back into the [.., n_tokens] batch
+            // layout (streams occupy contiguous token blocks in slab order).
+            cur = outs[0];
+            for (int s = 1; s < (int) n_seqs; ++s) {
+                cur = ggml_concat(ctx0, cur, outs[s], 1);
+            }
             cb(cur, "kqv_out", il);
         } else {
             ggml_tensor * k_all = kv;
