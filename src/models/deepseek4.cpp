@@ -2099,6 +2099,23 @@ static ggml_tensor * dsv4_gpu_mask_raw_swa(
     return dsv4_mul_scalar(ctx, dsv4_add_scalar(ctx, vis, -1.0f), 1.0e9f);         // 0 / -1e9
 }
 
+// A single-sequence ubatch may still be handed a multi-STREAM SWA KV cache:
+// graph_reserve builds a 1-seq (ubatch.n_seqs==1) graph over memory->init_full(),
+// whose slot_info spans ALL n_seq_max streams, so mctx_swa->get_k() returns a view
+// with ne[3]==n_stream (=2 under --parallel 2) while the kq mask is sized with
+// ne[3]==ubatch.n_seqs_unq==1 (llama-graph.cpp build_attn_inp_kq_mask). Collapsing
+// the K view to its first stream keeps the element count consistent with the
+// downstream single-stream 3D reshape and the 1-stream mask. No-op when the view
+// already has one stream: the --parallel 1 path and every real single-active-seq
+// runtime ubatch (find_slot gives s0==s1 -> ns==1, offset at the active stream).
+static ggml_tensor * dsv4_kv_single_stream(ggml_context * ctx, ggml_tensor * k) {
+    if (k->ne[3] <= 1) {
+        return k;
+    }
+    return ggml_view_4d(ctx, k, k->ne[0], k->ne[1], k->ne[2], 1,
+            k->nb[1], k->nb[2], k->nb[3], 0);
+}
+
 } // namespace
 
 llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_params & params) :
@@ -2224,6 +2241,10 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 // returns [head_dim, n_head_kv==1, n_kv, n_streams]; keep it 4D.
                 k_cache = ggml_reshape_4d(ctx0, k_cache, n_embd_head_k, 1, k_cache->ne[2], k_cache->ne[3]);
             } else {
+                // Single-seq ubatch: the cache may still expose ne[3]>1 (reserve
+                // over an init_full multi-stream cache) -> collapse to one stream
+                // so the 3D reshape and the 1-stream kq mask stay consistent.
+                k_cache = dsv4_kv_single_stream(ctx0, k_cache);
                 k_cache = ggml_reshape_3d(ctx0, k_cache, n_embd_head_k, 1, k_cache->ne[2]);
             }
             cur = build_attn_mha(q, k_cache, k_cache, nullptr, inp_attn->get_kq_mask_swa(),
@@ -2716,7 +2737,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                 "dsv4_idx_score_bucket_mask_pair")
                         : nullptr;
                     ggml_tensor * raw_mask_pair = inp_attn->get_kq_mask_swa();
-                    ggml_tensor * k_raw_pair = mctx_swa->get_k(ctx0, il);
+                    ggml_tensor * k_raw_pair = dsv4_kv_single_stream(ctx0, mctx_swa->get_k(ctx0, il));
                     k_raw_pair = ggml_reshape_3d(ctx0, k_raw_pair, n_embd_head_k, 1, k_raw_pair->ne[2]);
 
                     ggml_tensor * cur_c[3], * qr_c[3], * q_c[3], * pos_c[3];
@@ -2920,7 +2941,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                             cs_compressor ? cs_comp_row : nullptr);
                 }
 
-                ggml_tensor * k_raw = mctx_swa->get_k(ctx0, il);
+                ggml_tensor * k_raw = dsv4_kv_single_stream(ctx0, mctx_swa->get_k(ctx0, il));
                 k_raw = ggml_reshape_3d(ctx0, k_raw, n_embd_head_k, 1, k_raw->ne[2]);
                 k_all = k_raw;
                 v_all = k_raw;
