@@ -233,6 +233,14 @@ set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download
 llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# Multi-sequence (--parallel N) decode-equivalence test (the DeepSeek-V4
+# per-stream path added on the `multiseq` branch). Opt-in / manual: it needs a
+# model run with n_seq_max>=2, and the per-stream code is DEEPSEEK4-specific, so
+# it is meant to be run by hand against the DeepSeek-V4 GGUF rather than the
+# small CI download fixture. Registered with the "model" label and NOT tied to
+# the download fixture so `ctest` does not auto-run it against the wrong model.
+llama_build_and_test(test-parallel-decode.cpp LABEL "model" ARGS -m "${MODEL_DEST}" -ngl 99 -c 1024 -ub 64)
+
 llama_build_and_test(test-arg-parser.cpp)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
