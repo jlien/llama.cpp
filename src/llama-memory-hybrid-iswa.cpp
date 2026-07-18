@@ -258,6 +258,39 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     const bool dsv4_compressed = has_dsv4_compressed_kv();
 
+    // Concurrent DECODE co-batching (--parallel N). Normally the DeepSeek-V4
+    // compressed path emits ONE sequence per ubatch (split_seq), so N concurrent
+    // requests decode as ALTERNATING single-seq ubatches whose seq_id flips every
+    // token -> allow_reuse() rejects graph reuse every token (seq_id_unq / output
+    // mismatch) -> CUDA-graph replay never engages -> launch-bound (~3x slower).
+    // When the whole batch is a PURE single-token-per-sequence decode (every token
+    // a distinct sequence, none a pos-0 prompt token) on a non-unified cache, we
+    // instead co-batch them into one equal-seq ubatch (n_seqs>1, n_seq_tokens=1):
+    // the sequence SET is then stable token-to-token, allow_reuse() passes, the
+    // captured CUDA graph carries every sequence's cache pointers, and it replays.
+    // The per-stream compressed path handles n_seqs>1 / 1-token-per-stream.
+    // Prefill and any multi-token-per-sequence batch keep split_seq (the per-stream
+    // loop supports only 1 token per stream, asserts otherwise).
+    bool dsv4_cobatch_decode = false;
+    if (dsv4_compressed && !embd_all) {
+        const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
+        const auto & batch = balloc.get_batch();
+        if (!unified && batch.n_tokens > 1) {
+            dsv4_cobatch_decode = true;
+            std::vector<char> seen(dsv4_n_seq_max, 0);
+            for (int32_t i = 0; i < batch.n_tokens; ++i) {
+                const bool prompt0 = batch.pos && batch.pos[i] == 0;
+                const llama_seq_id sid = batch.seq_id[i][0];
+                if (batch.n_seq_id[i] != 1 || prompt0 ||
+                    sid < 0 || (uint32_t) sid >= dsv4_n_seq_max || seen[sid]) {
+                    dsv4_cobatch_decode = false;   // prefill / multi-token / repeated seq -> not pure decode
+                    break;
+                }
+                seen[sid] = 1;
+            }
+        }
+    }
+
     do {
         balloc.split_reset();
 
@@ -267,7 +300,13 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         while (true) {
             llama_ubatch ubatch;
 
-            if (dsv4_compressed) {
+            if (dsv4_cobatch_decode) {
+                // Pure concurrent decode: co-batch all sequences into one
+                // equal-seq ubatch (n_seqs>1, n_seq_tokens=1) for a stable,
+                // replayable decode graph. sequential=true keeps the co-batched
+                // sequence ids contiguous so they map to contiguous cache streams.
+                ubatch = balloc.split_equal(n_ubatch, /*sequential =*/ true);
+            } else if (dsv4_compressed) {
                 // DeepSeek V4 compressed attention keeps sequence-local compressor
                 // state and compressed cache rows. Process one sequence set per
                 // ubatch while still allowing multi-sequence batches at the API
