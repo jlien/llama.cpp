@@ -247,6 +247,11 @@ struct dsv4_index_entry {
     // is last_pos + off. Lets the unrolled nt=2 verify pair drive per-token
     // scalar inputs (off = -1 for the pair's first token, 0 for the second).
     int64_t       off    = 0;
+    // Sequence/stream this scalar belongs to under --parallel N (multi-seq
+    // decode). -1 == the legacy single-sequence meaning (value derived from the
+    // whole ubatch's last token). When >= 0, set_input() derives the value from
+    // THIS stream's last token so each stream drives its own replayable inputs.
+    int64_t       seq    = -1;
 };
 
 // Feature flag (env DSV4_CONSTANT_SHAPE): build the decode compressed-attention
@@ -369,38 +374,66 @@ public:
     // input, else we'd blow past GGML_SCHED_MAX_SPLIT_INPUTS.
     ggml_tensor * add_scalar_input(ggml_context * ctx, int64_t ratio, int64_t base,
                                    dsv4_idx_mode mode, ggml_type type, const char * name,
-                                   int64_t off = 0) {
+                                   int64_t off = 0, int64_t seq = -1) {
         for (const auto & ie : indices) {
-            if (ie.ratio == ratio && ie.base == base && ie.mode == mode && ie.off == off) {
+            if (ie.ratio == ratio && ie.base == base && ie.mode == mode && ie.off == off && ie.seq == seq) {
                 return ie.tensor;
             }
         }
         ggml_tensor * t = ggml_new_tensor_1d(ctx, type, 1);
         ggml_set_input(t);
         ggml_set_name(t, name);
-        indices.push_back({ t, ratio, base, mode, off });
+        indices.push_back({ t, ratio, base, mode, off, seq });
         return t;
     }
 
     ggml_tensor * add_index(ggml_context * ctx, int64_t ratio, int64_t base, const char * name,
-                            int64_t off = 0) {
-        return add_scalar_input(ctx, ratio, base, dsv4_idx_mode::POS_MOD, GGML_TYPE_I32, name, off);
+                            int64_t off = 0, int64_t seq = -1) {
+        return add_scalar_input(ctx, ratio, base, dsv4_idx_mode::POS_MOD, GGML_TYPE_I32, name, off, seq);
     }
     // RoPE position of the compressed chunk emitted this step (= last_pos+1-ratio).
     ggml_tensor * add_comp_pos_index(ggml_context * ctx, int64_t ratio, const char * name,
-                                     int64_t off = 0) {
-        return add_scalar_input(ctx, ratio, 0, dsv4_idx_mode::COMP_POS, GGML_TYPE_I32, name, off);
+                                     int64_t off = 0, int64_t seq = -1) {
+        return add_scalar_input(ctx, ratio, 0, dsv4_idx_mode::COMP_POS, GGML_TYPE_I32, name, off, seq);
     }
     // Cache write row: real completed-chunk row on a compression boundary, else a
     // throwaway scratch row (so the always-built store never corrupts a real row).
     ggml_tensor * add_comp_row_index(ggml_context * ctx, int64_t ratio, int64_t scratch_row, const char * name,
-                                     int64_t off = 0) {
-        return add_scalar_input(ctx, ratio, scratch_row, dsv4_idx_mode::COMP_ROW, GGML_TYPE_I32, name, off);
+                                     int64_t off = 0, int64_t seq = -1) {
+        return add_scalar_input(ctx, ratio, scratch_row, dsv4_idx_mode::COMP_ROW, GGML_TYPE_I32, name, off, seq);
     }
     // 1.0 on a compression boundary, else 0.0 (selects shifted vs unshifted state).
     ggml_tensor * add_boundary_flag(ggml_context * ctx, int64_t ratio, const char * name,
-                                    int64_t off = 0) {
-        return add_scalar_input(ctx, ratio, 0, dsv4_idx_mode::BOUNDARY_FLAG, GGML_TYPE_F32, name, off);
+                                    int64_t off = 0, int64_t seq = -1) {
+        return add_scalar_input(ctx, ratio, 0, dsv4_idx_mode::BOUNDARY_FLAG, GGML_TYPE_F32, name, off, seq);
+    }
+
+    // --- multi-seq (--parallel N) constant-shape reuse tracking ---------
+    // Per (ratio, stream) record of the decode regime the graph was BUILT for,
+    // so can_reuse() forces a rebuild exactly when a stream would change graph
+    // topology/shape: a const-shape stream crossing the fixed width, or an
+    // exact stream crossing a compression boundary (n_comp_visible or the
+    // should_compress store-node presence flips). Without this the replayable
+    // multi-seq graph would be reused with a stale per-stream position.
+    struct dsv4_cs_stream_entry {
+        int64_t ratio;
+        int64_t seq;
+        bool    const_shape;   // true: fixed-regime (track fixed flag); false: exact (track ncv+should_comp)
+        int64_t ncv;           // exact: n_comp_visible at build
+        bool    should_comp;   // exact: (pos+1)%ratio==0 at build
+        bool    fixed;         // const_shape: n_comp_visible <= cs_nc_fixed at build
+    };
+    std::vector<dsv4_cs_stream_entry> cs_streams;
+    int64_t cs_nc_fixed_val = 0;
+    int64_t cs_n_seqs       = 0;
+    void note_cs_stream(int64_t ratio, int64_t seq, int64_t n_seqs, int64_t nc_fixed,
+                        bool const_shape, int64_t ncv, bool should_comp, bool fixed) {
+        cs_nc_fixed_val = nc_fixed;
+        cs_n_seqs       = n_seqs;
+        for (const auto & e : cs_streams) {
+            if (e.ratio == ratio && e.seq == seq) return;
+        }
+        cs_streams.push_back({ ratio, seq, const_shape, ncv, should_comp, fixed });
     }
 
     // --- MTP speculative-decode inputs (phase B) ------------------------
@@ -472,12 +505,24 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         const llama_pos last_pos = (ubatch && ubatch->pos && ubatch->n_tokens > 0)
             ? ubatch->pos[ubatch->n_tokens - 1] : 0;
+        // Per-stream token layout for multi-seq (--parallel N) decode: sequences
+        // occupy contiguous equal-size token slabs, so stream s's last token is
+        // at s*n_seq_tokens + (n_seq_tokens-1).
+        const int64_t ub_n_seqs = (ubatch && ubatch->n_seqs > 0) ? (int64_t) ubatch->n_seqs : 1;
+        const int64_t ub_nst    = (ubatch && ubatch->n_tokens > 0) ? (int64_t) ubatch->n_tokens / ub_n_seqs : 1;
         for (const auto & ie : indices) {
             if (ie.tensor == nullptr || ie.tensor->buffer == nullptr) {
                 continue;
             }
             const int64_t r = ie.ratio;
-            const llama_pos eff_pos = last_pos + ie.off;   // per-token offset (nt=2 unroll)
+            llama_pos stream_last_pos = last_pos;
+            if (ie.seq >= 0 && ubatch && ubatch->pos && ub_nst > 0) {
+                int64_t tok = ie.seq * ub_nst + (ub_nst - 1);
+                if (tok >= (int64_t) ubatch->n_tokens) tok = (int64_t) ubatch->n_tokens - 1;
+                if (tok < 0) tok = 0;
+                stream_last_pos = ubatch->pos[tok];
+            }
+            const llama_pos eff_pos = stream_last_pos + ie.off;   // per-token offset (nt=2 unroll)
             const bool boundary = (r > 0) && (((eff_pos + 1) % r) == 0);
             switch (ie.mode) {
                 case dsv4_idx_mode::POS_MOD: {
@@ -637,6 +682,41 @@ public:
         }
         if (mtp_mask2 != nullptr && mtp_mask2->ne[0] != mtp_ring + nt + 2) {
             return false;
+        }
+        // Multi-seq (--parallel N) decode: rebuild when a stream would change the
+        // per-stream graph topology/shape. const-shape streams: rebuild on a fixed
+        // <-> exact regime flip. exact streams: rebuild when n_comp_visible or the
+        // should_compress store-node presence changes (compression boundary).
+        if (!cs_streams.empty()) {
+            const int64_t nseq = cs_n_seqs > 0 ? cs_n_seqs : 1;
+            if (nt % nseq != 0) {
+                return false;
+            }
+            const int64_t nst = nt / nseq;
+            for (const auto & e : cs_streams) {
+                int64_t tok = e.seq * nst + (nst - 1);
+                if (tok < 0 || tok >= nt) {
+                    return false;
+                }
+                const llama_pos p = ub.pos ? ub.pos[tok] : (llama_pos) tok;
+                const int64_t ncv = e.ratio > 0 ? (p + 1) / e.ratio : 0;
+                if (e.const_shape) {
+                    const bool fixed_now = ncv <= cs_nc_fixed_val;
+                    if (fixed_now != e.fixed) {
+                        return false;
+                    }
+                    // the compressed-attention branch appears once n_comp_visible
+                    // crosses 0 -> rebuild on that presence flip.
+                    if ((ncv > 0) != (e.ncv > 0)) {
+                        return false;
+                    }
+                } else {
+                    const bool sc_now = e.ratio > 0 && (((p + 1) % e.ratio) == 0);
+                    if (ncv != e.ncv || sc_now != e.should_comp) {
+                        return false;
+                    }
+                }
+            }
         }
         // The comp branch must appear the moment n_comp_visible crosses 0 for
         // any ratio -> force a rebuild (see note_comp_presence).
@@ -2358,25 +2438,59 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                             "multi-seq decode expects 1 token/stream under the equal-seq hybrid split");
                     const int64_t n_comp_before  = first_pos / compress_ratio;
                     const int64_t n_comp_visible = (last_pos + 1) / compress_ratio;
+                    const int64_t n_comp_cache   = mctx_dsv4->get_dsv4_n_comp(il);
+                    const int64_t cs_nc_fixed    = std::min<int64_t>(hparams.indexer_top_k, n_comp_cache);
+                    const bool    should_comp    = ((last_pos + 1) % compress_ratio) == 0;
 
-                    // Baked (no scalar-input) single-token compressor step: the
-                    // position is folded into the graph, so the graph is not
-                    // reusable across tokens -- acceptable for the correctness
-                    // path (CUDA-graph replay is a single-seq-only optimization).
+                    // Constant-shape / scalar-input decode (mirrors the single-seq
+                    // path). cs_scalar drives the compressor STATE update from
+                    // per-stream scalar inputs (ape row + state-ring write row) so the
+                    // state subgraph is CUDA-graph replayable instead of baking the
+                    // position; use_const_shape (ratio-4, n_comp_visible fits the fixed
+                    // width) additionally ALWAYS-builds the compression block and
+                    // attends a FIXED cs_nc_fixed-wide cache view under a GPU causal
+                    // mask, so the whole per-stream decode graph is depth-invariant and
+                    // replays across compression boundaries. Gated on
+                    // dsv4_constant_shape_enabled() exactly like single-seq -> with it
+                    // OFF this is byte-identical to the baked correctness path (and to
+                    // the single-seq solo path, so the equivalence harness still holds).
+                    const bool cs_scalar       = dsv4_constant_shape_enabled();
+                    const bool cs_enabled      = cs_scalar && compress_ratio == 4 && cs_nc_fixed < n_comp_cache;
+                    const bool use_const_shape = cs_enabled && n_comp_visible <= cs_nc_fixed;
+
+                    ggml_tensor * attn_ape_idx = cs_scalar
+                        ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, 0, "dsv4_ms_attn_ape_idx", 0, s) : nullptr;
+                    ggml_tensor * attn_row_idx = cs_scalar
+                        ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, compress_ratio == 4 ? compress_ratio : 0, "dsv4_ms_attn_row_idx", 0, s) : nullptr;
+                    ggml_tensor * cs_comp_pos = use_const_shape
+                        ? get_dsv4_inputs()->add_comp_pos_index(ctx0, compress_ratio, "dsv4_ms_cs_comp_pos", 0, s) : nullptr;
+                    ggml_tensor * cs_boundary = use_const_shape
+                        ? get_dsv4_inputs()->add_boundary_flag(ctx0, compress_ratio, "dsv4_ms_cs_boundary", 0, s) : nullptr;
+                    ggml_tensor * cs_comp_row = use_const_shape
+                        ? get_dsv4_inputs()->add_comp_row_index(ctx0, compress_ratio, n_comp_cache - 1, "dsv4_ms_cs_comp_row", 0, s) : nullptr;
+
+                    // Record this stream's build-time regime so can_reuse() rebuilds
+                    // exactly when it would change graph shape/topology.
+                    if (cs_scalar) {
+                        get_dsv4_inputs()->note_cs_stream(compress_ratio, s, n_seqs, cs_nc_fixed,
+                                use_const_shape, n_comp_visible, should_comp, use_const_shape);
+                    }
+
                     dsv4_decode_compressor dec = dsv4_build_compressor_decode(ctx0, cur_s,
                             prev_kv_col, prev_sc_col,
                             layer.attn_compressor_kv, layer.attn_compressor_gate,
                             layer.attn_compressor_ape, layer.attn_compressor_norm,
                             n_embd_head_k, n_rot, last_pos, compress_ratio,
                             rope_type, rope_cfg, norm_rms_eps,
-                            nullptr, nullptr, nullptr, nullptr);
+                            attn_ape_idx, attn_row_idx, cs_comp_pos, cs_boundary);
                     dsv4_store_state_segment(ctx0, gf, dec.kv_state,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, 0);
                     dsv4_store_state_segment(ctx0, gf, dec.score_state, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, 0);
 
                     ggml_tensor * attn_k_cache_stored = nullptr;
                     if (dec.kv_comp != nullptr) {
                         dec.kv_comp = ggml_dsv4_fp8_kv_quantize(ctx0, dec.kv_comp, n_rot);
-                        attn_k_cache_stored = store_attn_cache_rows(dec.kv_comp, n_comp_before, n_comp_visible - n_comp_before, nullptr);
+                        attn_k_cache_stored = store_attn_cache_rows(dec.kv_comp, n_comp_before, n_comp_visible - n_comp_before,
+                                use_const_shape ? cs_comp_row : nullptr);
                     }
 
                     // This stream's raw SWA K slice + raw mask slice (stream axis
@@ -2403,7 +2517,11 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                         ggml_tensor * attn_k_cache = attn_k_cache_stored
                             ? attn_k_cache_stored
                             : mctx_dsv4->get_dsv4_attn_k(ctx0, il, seq_id);
-                        ggml_tensor * kv_comp_cache = dsv4_cache_view_3d(ctx0, attn_k_cache, n_comp_visible);
+                        // const-shape: FIXED cs_nc_fixed-wide view (rows
+                        // [n_comp_visible, cs_nc_fixed) are zero-init + masked -inf by
+                        // the GPU causal mask); exact n_comp_visible width otherwise.
+                        const int64_t nc_view = use_const_shape ? cs_nc_fixed : n_comp_visible;
+                        ggml_tensor * kv_comp_cache = dsv4_cache_view_3d(ctx0, attn_k_cache, nc_view);
                         k_all_s = ggml_concat(ctx0, k_raw, kv_comp_cache, 2);
                         v_all_s = k_all_s;
 
@@ -2415,27 +2533,44 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                             ggml_tensor * prev_isc = dsv4_view_state_segment(ctx0, prev_sc_state_all,
                                     (int64_t) s * state_size + attn_state_layout.elems, index_state_layout.width, index_state_layout.rows);
 
+                            ggml_tensor * idx_ape_idx = cs_scalar
+                                ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, 0, "dsv4_ms_idx_ape_idx", 0, s) : nullptr;
+                            ggml_tensor * idx_row_idx = cs_scalar
+                                ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, compress_ratio == 4 ? compress_ratio : 0, "dsv4_ms_idx_row_idx", 0, s) : nullptr;
                             dsv4_decode_compressor idec = dsv4_build_compressor_decode(ctx0, cur_s,
                                     prev_ikv, prev_isc,
                                     layer.indexer_compressor_kv, layer.indexer_compressor_gate,
                                     layer.indexer_compressor_ape, layer.indexer_compressor_norm,
                                     hparams.indexer_head_size, n_rot, last_pos, compress_ratio,
                                     rope_type, rope_cfg, norm_rms_eps,
-                                    nullptr, nullptr, nullptr, nullptr);
+                                    idx_ape_idx, idx_row_idx, cs_comp_pos, cs_boundary);
                             dsv4_store_state_segment(ctx0, gf, idec.kv_state,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, attn_state_layout.elems);
                             dsv4_store_state_segment(ctx0, gf, idec.score_state, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, attn_state_layout.elems);
 
                             ggml_tensor * index_k_cache_stored = nullptr;
                             if (idec.kv_comp != nullptr) {
-                                index_k_cache_stored = store_index_cache_rows(idec.kv_comp, n_comp_before, n_comp_visible - n_comp_before, nullptr);
+                                index_k_cache_stored = store_index_cache_rows(idec.kv_comp, n_comp_before, n_comp_visible - n_comp_before,
+                                        use_const_shape ? cs_comp_row : nullptr);
                             }
 
-                            if (n_comp_visible <= hparams.indexer_top_k) {
+                            if (use_const_shape) {
+                                // Depth-invariant causal mask over the FIXED width,
+                                // computed on-device from this stream's position (rows
+                                // >= n_comp_visible -> -inf). The GPU mask (-1e9) and
+                                // the single-seq CPU COMPRESS_FIXED mask (-INF) push a
+                                // row to the same weight-0, so the softmax is identical.
+                                comp_mask = dsv4_gpu_mask_comp_causal(ctx0, pos_s, cs_nc_fixed, compress_ratio, 1);
+                            } else if (n_comp_visible <= hparams.indexer_top_k) {
                                 // Every visible compressed row is a complete chunk
                                 // strictly before this decode token -> all causally
                                 // valid -> an all-zero mask (no top-k needed).
                                 comp_mask = dsv4_new_filled_2d(ctx0, n_comp_visible, n_seq_tokens, 0.0f);
                             } else {
+                                // Beyond the fixed width: exact top-k over the full
+                                // visible index cache (correct; not constant-shape,
+                                // rebuilds per boundary). The constant-shape bucketed
+                                // GATHER (DSV4_CS_BUCKET) long-context fast path is
+                                // deferred for multi-seq (see report).
                                 ggml_tensor * index_cache = dsv4_cache_view_3d(ctx0,
                                         index_k_cache_stored ? index_k_cache_stored : mctx_dsv4->get_dsv4_index_k(ctx0, il, seq_id),
                                         n_comp_visible);
