@@ -310,6 +310,14 @@ static dsv4_mtp_module & dsv4_mtp_get();
 static int64_t dsv4_mtp_ring_pos_at(int64_t r);
 static const float * dsv4_mtp_seed_data(size_t need);
 
+// Temporary graph-reuse debug logger (env RUDBG), shares the file with
+// llama-graph.cpp's rudbg_fp() so the dsv4 input's reuse decision lands in the
+// same /tmp/rudbg_marker.log timeline.
+static FILE * dsv4_rudbg_fp() {
+    static FILE * fp = getenv("RUDBG") ? fopen("/tmp/rudbg_marker.log", "a") : nullptr;
+    return fp;
+}
+
 class dsv4_graph_inputs : public llm_graph_input_i {
 public:
     ggml_tensor * add_mask(
@@ -696,6 +704,7 @@ public:
             for (const auto & e : cs_streams) {
                 int64_t tok = e.seq * nst + (nst - 1);
                 if (tok < 0 || tok >= nt) {
+                    if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 cs_stream r%lld s%lld: tok oob (%lld/%lld) -> rebuild\n", (long long)e.ratio, (long long)e.seq, (long long)tok, (long long)nt); fflush(fp); }
                     return false;
                 }
                 const llama_pos p = ub.pos ? ub.pos[tok] : (llama_pos) tok;
@@ -703,16 +712,19 @@ public:
                 if (e.const_shape) {
                     const bool fixed_now = ncv <= cs_nc_fixed_val;
                     if (fixed_now != e.fixed) {
+                        if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 cs_stream r%lld s%lld: fixed flip %d->%d (ncv=%lld ncfix=%lld) -> rebuild\n", (long long)e.ratio, (long long)e.seq, (int)e.fixed, (int)fixed_now, (long long)ncv, (long long)cs_nc_fixed_val); fflush(fp); }
                         return false;
                     }
                     // the compressed-attention branch appears once n_comp_visible
                     // crosses 0 -> rebuild on that presence flip.
                     if ((ncv > 0) != (e.ncv > 0)) {
+                        if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 cs_stream r%lld s%lld: presence flip (ncv %lld->%lld) -> rebuild\n", (long long)e.ratio, (long long)e.seq, (long long)e.ncv, (long long)ncv); fflush(fp); }
                         return false;
                     }
                 } else {
                     const bool sc_now = e.ratio > 0 && (((p + 1) % e.ratio) == 0);
                     if (ncv != e.ncv || sc_now != e.should_comp) {
+                        if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 cs_stream r%lld s%lld EXACT: ncv %lld->%lld should_comp %d->%d (pos=%lld) -> rebuild\n", (long long)e.ratio, (long long)e.seq, (long long)e.ncv, (long long)ncv, (int)e.should_comp, (int)sc_now, (long long)p); fflush(fp); }
                         return false;
                     }
                 }
@@ -760,8 +772,13 @@ public:
                 default:                              return false;
             }
             if (m.tensor->ne[0] != want_n0) {
+                if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 mask kind%d: ne0 %lld != want %lld -> rebuild\n", (int)m.kind, (long long)m.tensor->ne[0], (long long)want_n0); fflush(fp); }
                 return false;
             }
+        }
+        if (FILE * fp = dsv4_rudbg_fp()) {
+            static long okn = 0;
+            if (++okn <= 200000) { fprintf(fp, "  dsv4 can_reuse OK (cs_streams=%zu masks=%zu presence=%zu widths=%zu)\n", cs_streams.size(), masks.size(), presence.size(), widths.size()); fflush(fp); }
         }
         return true;
     }

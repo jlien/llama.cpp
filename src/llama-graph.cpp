@@ -954,13 +954,35 @@ void llm_graph_result::set_outputs() {
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (FILE * fp = rudbg_fp()) {
         static long n = 0;
-        if (++n <= 6000) {
+        if (++n <= 200000) {
             const auto & a = this->params; const auto & b = params;
-            fprintf(fp, "enter#%ld allow=%d | ntok %d/%d nseq %d/%d nsequnq %d/%d eqseq %d/%d nout %u/%u nsamp %zu/%zu arch %d/%d gtype %d/%d emb %d/%d caus %d/%d\n",
+            // Replicate the allow_reuse() sub-checks that are NOT covered by the
+            // scalar fields below, so a failing multi-seq reuse can be localized:
+            //   the equal_seqs seq_id_unq match, the per-token output/seq_id match.
+            bool sidunq_ok = a.ubatch.n_seqs_unq == b.ubatch.n_seqs_unq;
+            if (sidunq_ok && a.ubatch.data && b.ubatch.data) {
+                for (uint32_t s = 0; s < a.ubatch.n_seqs_unq; ++s) {
+                    sidunq_ok = sidunq_ok && (a.ubatch.seq_id_unq[s] == b.ubatch.seq_id_unq[s]);
+                }
+            }
+            bool out_ok = (a.ubatch.n_tokens == b.ubatch.n_tokens) && a.ubatch.data && b.ubatch.data;
+            if (out_ok) {
+                for (uint32_t i = 0; i < a.ubatch.n_tokens; ++i) {
+                    out_ok = out_ok && (a.ubatch.output[i] == b.ubatch.output[i])
+                                    && (a.ubatch.seq_id[i][0] == b.ubatch.seq_id[i][0]);
+                }
+            }
+            fprintf(fp, "enter#%ld allow=%d | ntok %d/%d nseqtok %d/%d nseq %d/%d nsequnq %d/%d eqseq %d/%d nout %u/%u nsamp %zu/%zu data %d/%d sidunq_ok=%d out_ok=%d cvec=%d loras=%d arch %d/%d gtype %d/%d emb %d/%d caus %d/%d\n",
                 n, (int)this->params.allow_reuse(params),
-                a.ubatch.n_tokens, b.ubatch.n_tokens, a.ubatch.n_seqs, b.ubatch.n_seqs,
-                a.ubatch.n_seqs_unq, b.ubatch.n_seqs_unq, (int)a.ubatch.equal_seqs(), (int)b.ubatch.equal_seqs(),
+                a.ubatch.n_tokens, b.ubatch.n_tokens,
+                a.ubatch.n_seq_tokens, b.ubatch.n_seq_tokens,
+                a.ubatch.n_seqs, b.ubatch.n_seqs,
+                a.ubatch.n_seqs_unq, b.ubatch.n_seqs_unq,
+                (int)a.ubatch.equal_seqs(), (int)b.ubatch.equal_seqs(),
                 a.n_outputs, b.n_outputs, a.samplers.size(), b.samplers.size(),
+                (int)(a.ubatch.data != nullptr), (int)(b.ubatch.data != nullptr),
+                (int)sidunq_ok, (int)out_ok,
+                (int)(a.cvec == b.cvec), (int)(a.loras == b.loras),
                 (int)a.arch, (int)b.arch, (int)a.gtype, (int)b.gtype,
                 (int)a.cparams.embeddings, (int)b.cparams.embeddings, (int)a.cparams.causal_attn, (int)b.cparams.causal_attn);
             fflush(fp);
@@ -989,7 +1011,7 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
         }
         if (FILE * fp = rudbg_fp()) {
             static long m = 0;
-            if (m < 60000) { ++m; fprintf(fp, "  input idx %d type %s -> %d\n", idx, typeid(*input).name(), (int)cur); fflush(fp); }
+            if (m < 500000) { ++m; fprintf(fp, "  input idx %d type %s -> %d\n", idx, typeid(*input).name(), (int)cur); fflush(fp); }
         }
         ++idx;
         res = res && cur;
@@ -997,7 +1019,7 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (FILE * fp = rudbg_fp()) {
         static long ncall = 0, nok = 0;
         ++ncall; if (res) ++nok;
-        if (ncall <= 14) { fprintf(fp, "RESULT call %ld reuse=%d (ok %ld) ninputs=%d\n", ncall, (int)res, nok, (int)inputs.size()); fflush(fp); }
+        if (ncall <= 500000) { fprintf(fp, "RESULT call %ld reuse=%d (ok %ld) ninputs=%d\n", ncall, (int)res, nok, (int)inputs.size()); fflush(fp); }
     }
 
     if (debug > 0) {
