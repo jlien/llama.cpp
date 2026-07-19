@@ -264,6 +264,21 @@ static bool dsv4_constant_shape_enabled() {
     return v;
 }
 
+// Increment 1 (env DSV4_CS_PREFILL, also needs DSV4_CONSTANT_SHAPE + GPU masks):
+// bucket the multi-token PREFILL compressed-attention READ widths to a
+// DSV4_CS_BUCKET multiple so they are const within a bucket. Read-side ONLY;
+// write-side and can_reuse are unchanged (can_reuse stays false -> the graph
+// rebuilds every ubatch and the baked write-side values remain correct).
+static bool dsv4_cs_prefill_enabled() {
+    static const bool v = getenv("DSV4_CS_PREFILL") != nullptr;
+    return v;
+}
+// Extra correctness asserts for the cs_prefill read-side (env DSV4_CS_PREFILL_DEBUG).
+static bool dsv4_cs_prefill_debug() {
+    static const bool v = getenv("DSV4_CS_PREFILL_DEBUG") != nullptr;
+    return v;
+}
+
 // Kill-switch for the top-k GATHER decode path (the beyond-top_k long-context
 // regime). With DSV4_CONSTANT_SHAPE set and this unset, decode past
 // n_comp_visible > top_k gathers the selected 512 compressed rows via
@@ -3278,6 +3293,52 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 v_all = k_raw;
                 attn_mask = inp_attn->self_kq_mask_swa;
 
+                // ---- Increment 1: PREFILL read-side width bucketing ----
+                // cs_prefill is a strictly PARALLEL n_tokens>1 admission: the decode
+                // const-shape flags (cs_infra_ok / use_const_shape / use_topk_gather) stay
+                // n_tokens==1 and untouched. Bucket the compressed-row READ width to a
+                // DSV4_CS_BUCKET multiple ONLY where the padding rows [n_comp_visible,
+                // nc_idx_pf) provably contribute exactly zero: (a) ratio-128 dense causal
+                // mask, padding masked -1e9 + zero cache -> exp(-1e9)=0; (b) ratio-4
+                // SPARSE-FA chunks, comp mask read THROUGH the top-k index list so padding
+                // (score -1e9, far below visible reals) is never selected. ratio-4 DENSE
+                // from_topk chunks are NOT bucketed (nc_idx_pf == n_comp_visible): the
+                // from_topk -1e30 valid-threshold does not sink the GPU mask -1e9 padding
+                // below negative-scored real rows, so bucketing there would pollute the
+                // softmax and diverge from the future-attending baseline; kept on the exact
+                // legacy width. can_reuse stays FALSE: note_comp_width() still records the
+                // UNBUCKETED n_comp_visible so the reuse width-check fails every ubatch and
+                // the baked write-side (comp_pos / store row) values remain correct.
+                const bool cs_prefill = dsv4_constant_shape_enabled()
+                    && dsv4_cs_prefill_enabled()
+                    && !dsv4_gpu_masks_disabled()
+                    && n_tokens > 1 && chunk_aligned
+                    && n_comp_visible > 0 && !cs_pair;
+                bool pf_do_bucket = false;
+                if (cs_prefill) {
+                    if (compress_ratio == 128) {
+                        pf_do_bucket = true;
+                    } else {
+                        // ratio 4: bucket iff this chunk takes the sparse-FA path
+                        // (mirror the sparse_fa gate computed further below).
+                        const int64_t pf_top_k = std::min<int64_t>(hparams.indexer_top_k, n_comp_visible);
+                        const int64_t pf_n_raw = k_raw->ne[2];
+                        const int64_t pf_fa_w  = pf_n_raw + n_comp_visible;
+                        const int64_t pf_fa_wp = GGML_PAD(pf_fa_w, 256);
+                        const int     pf_sfa   = dsv4_sparse_fa_mode();
+                        const int64_t pf_n_sel = pf_sfa == 2 ? pf_fa_w : pf_n_raw + pf_top_k;
+                        const bool    pf_selok = pf_n_sel % 32 == 0 || pf_fa_wp > pf_fa_w;
+                        pf_do_bucket = pf_sfa > 0 && cparams.flash_attn
+                            && pf_fa_wp >= 8192 && pf_selok;
+                    }
+                }
+                const int64_t nc_idx_pf = pf_do_bucket
+                    ? std::min<int64_t>(GGML_PAD(n_comp_visible, DSV4_CS_BUCKET), n_comp_cache - 1)
+                    : n_comp_visible;
+                if (pf_do_bucket && dsv4_cs_prefill_debug()) {
+                    GGML_ASSERT(nc_idx_pf >= n_comp_visible && nc_idx_pf < n_comp_cache);
+                }
+
                 if (n_comp_visible > 0) {
                     // Read the POST-STORE cache tensor when this token wrote it, so
                     // the read is ordered after the compressed-KV write (RAW edge).
@@ -3293,7 +3354,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                     // Only for the ratio-4, single-token, <=top_k regime (the
                     // measured-collapse band, ctx up to ~2048); beyond that the
                     // variable top-k gather path takes over.
-                    const int64_t nc_view = use_const_shape ? cs_nc_fixed : n_comp_visible;
+                    const int64_t nc_view = use_const_shape ? cs_nc_fixed : nc_idx_pf;
                     ggml_tensor * kv_comp_cache = dsv4_cache_view_3d(ctx0, attn_k_cache, nc_view);
                     // V4's KV cache is F16 (forced via llama-model.cpp). CUDA's
                     // ggml_concat now supports F16 directly (ggml-cuda/concat.cu),
@@ -3413,7 +3474,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                         rope_type,
                                         rope_cfg)
                                 : dsv4_build_indexer_scores_prefill(ctx0,
-                                        cur, qr, dsv4_cache_view_3d(ctx0, mctx_dsv4->get_dsv4_index_k(ctx0, il, seq_id), n_comp_visible),
+                                        cur, qr, dsv4_cache_view_3d(ctx0, mctx_dsv4->get_dsv4_index_k(ctx0, il, seq_id), nc_idx_pf),
                                         layer.indexer_attn_q_b,
                                         layer.indexer_proj,
                                         inp_pos,
@@ -3423,7 +3484,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                         // input; note_comp_width() takes over reuse gating.
                                         !dsv4_gpu_masks_disabled()
                                             ? (get_dsv4_inputs()->note_comp_width(compress_ratio, n_comp_visible),
-                                               get_gpu_comp_mask(n_comp_visible, compress_ratio))
+                                               get_gpu_comp_mask(nc_idx_pf, compress_ratio))
                                             : get_dsv4_inputs()->add_mask(ctx0,
                                                 dsv4_mask_kind::COMPRESS_CAUSAL,
                                                 n_comp_visible, n_tokens,
@@ -3501,7 +3562,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                 if (sparse_fa) {
                                     if (!dsv4_gpu_masks_disabled()) {
                                         get_dsv4_inputs()->note_comp_width(compress_ratio, n_comp_visible);
-                                        comp_mask = get_gpu_comp_mask(n_comp_visible, compress_ratio);
+                                        comp_mask = get_gpu_comp_mask(nc_idx_pf, compress_ratio);
                                     } else {
                                         comp_mask = get_dsv4_inputs()->add_mask(ctx0,
                                                 dsv4_mask_kind::COMPRESS_CAUSAL,
@@ -3549,7 +3610,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                             // Prompt-chunk path: GPU-built causal mask (shared
                             // across layers); reuse gated by note_comp_width.
                             get_dsv4_inputs()->note_comp_width(compress_ratio, n_comp_visible);
-                            comp_mask = get_gpu_comp_mask(n_comp_visible, compress_ratio);
+                            comp_mask = get_gpu_comp_mask(nc_idx_pf, compress_ratio);
                         } else {
                             comp_mask = get_dsv4_inputs()->add_mask(ctx0,
                                     dsv4_mask_kind::COMPRESS_CAUSAL,
@@ -3560,6 +3621,10 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                     }
 
                     attn_mask = ggml_concat(ctx0, attn_mask, comp_mask, 0);
+                    if (cs_prefill && dsv4_cs_prefill_debug()) {
+                        GGML_ASSERT(comp_mask->ne[0] == nc_idx_pf &&
+                                    k_all->ne[2] == k_raw->ne[2] + nc_idx_pf);
+                    }
                 }
                 } // end legacy (non-cs_pair) decode path
             }
