@@ -1199,7 +1199,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    // Reuse (and thus CUDA-graph replay) is kept for single-token-per-sequence
+    // DECODE only. Multi-token (PREFILL / speculative-verify) ubatches take the
+    // rebuild path instead: it rotates the scheduler's cur_copy per ubatch
+    // (ggml_backend_sched_alloc_graph) and does NOT issue the full
+    // ggml_backend_sched_synchronize() barrier below, so consecutive prefill
+    // ubatches PIPELINE across the layer-split (fills all GPUs) instead of
+    // draining after each one. The reuse path's barrier (needed because a reused
+    // graph shares one set of compute buffers) is what serialized prefill; decode
+    // is autoregressive and can't pipeline anyway, so it keeps reuse+replay.
+    // This gives prefill pipeline AND decode replay without rotating a
+    // reused/CUDA-graph-captured graph across copies (which would read stale
+    // per-copy inputs).
+    const bool reuse_ok = ubatch.n_seq_tokens == 1;
+    if (!graph_reuse_disable && reuse_ok && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
