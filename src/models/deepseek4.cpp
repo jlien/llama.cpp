@@ -2379,6 +2379,12 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
             ggml_tensor * raw_mask_all = inp_attn->get_kq_mask_swa();    // [n_kv, n_seq_tokens, 1, n_streams]
 
             std::vector<ggml_tensor *> outs((size_t) n_seqs, nullptr);
+            // Per-stream attention operands, collected so the attention can be
+            // issued ONCE over all streams (batched on the ne[3] stream axis)
+            // instead of a sequential per-stream build_attn_mha.
+            std::vector<ggml_tensor *> kstk((size_t) n_seqs, nullptr);  // per-stream K (== V, MLA)
+            std::vector<ggml_tensor *> mstk((size_t) n_seqs, nullptr);  // per-stream final mask
+            std::vector<ggml_tensor *> qstk((size_t) n_seqs, nullptr);  // per-stream q (fallback only)
             for (int s = 0; s < (int) n_seqs; ++s) {
                 const int64_t     tok0      = (int64_t) s * n_seq_tokens;
                 const llama_seq_id seq_id   = ubatch.seq_id[s][0];
@@ -2625,15 +2631,53 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                     v_all_s = k_all_s;
                 }
                 ggml_tensor * mask_cnv = cparams.flash_attn ? ggml_cast(ctx0, attn_mask_s, GGML_TYPE_F16) : attn_mask_s;
-                outs[s] = build_attn_mha(q_s, k_all_s, v_all_s, nullptr, mask_cnv,
-                        layer.attn_sinks, nullptr, nullptr, kq_scale, il);
+                // Defer the attention: collect this stream's K/V/mask so it can be
+                // batched with the other streams into one build_attn_mha below.
+                kstk[s] = k_all_s;   // v_all_s == k_all_s (MLA); pass k for both
+                mstk[s] = mask_cnv;
+                qstk[s] = q_s;
             }
 
-            // Recombine the per-stream outputs back into the [.., n_tokens] batch
-            // layout (streams occupy contiguous token blocks in slab order).
-            cur = outs[0];
-            for (int s = 1; s < (int) n_seqs; ++s) {
-                cur = ggml_concat(ctx0, cur, outs[s], 1);
+            // Batch the attention across streams when every stream produced the
+            // SAME K width (the const-shape fixed-regime decode: n_kv + cs_nc_fixed
+            // is identical for all streams). Stacking each stream's [head_dim,1,W]
+            // K (== V) and [W,1] mask on the STREAM axis ne[3] lets ONE
+            // build_attn_mha / flash-attn kernel process both streams concurrently
+            // (it splits q on k->ne[3]==n_streams, and its output is already in
+            // batch token order), instead of N sequential per-stream attentions ->
+            // higher GPU occupancy. Falls back to per-stream attention whenever the
+            // widths differ (mixed fixed / exact-top-k / prefill regimes), keeping
+            // correctness. Shapes are stable per regime, so replay is preserved.
+            bool batch_attn = n_seqs > 1 && n_seq_tokens == 1;
+            for (int s = 0; s < (int) n_seqs && batch_attn; ++s) {
+                if (kstk[s] == nullptr || mstk[s] == nullptr ||
+                    kstk[s]->ne[0] != kstk[0]->ne[0] || kstk[s]->ne[2] != kstk[0]->ne[2] ||
+                    mstk[s]->ne[0] != mstk[0]->ne[0] || mstk[s]->ne[1] != mstk[0]->ne[1] ||
+                    mstk[s]->type != mstk[0]->type) {
+                    batch_attn = false;
+                }
+            }
+            if (batch_attn) {
+                ggml_tensor * k_batched = kstk[0];   // [head_dim, 1, W, 1]
+                ggml_tensor * m_batched = mstk[0];   // [W, 1, 1, 1]
+                for (int s = 1; s < (int) n_seqs; ++s) {
+                    k_batched = ggml_concat(ctx0, k_batched, kstk[s], 3);   // -> [.., .., .., n_seqs]
+                    m_batched = ggml_concat(ctx0, m_batched, mstk[s], 3);
+                }
+                // whole-batch q: build_attn_mha splits it on k_batched->ne[3]==n_seqs.
+                cur = build_attn_mha(q, k_batched, k_batched, nullptr, m_batched,
+                        layer.attn_sinks, nullptr, nullptr, kq_scale, il);
+            } else {
+                for (int s = 0; s < (int) n_seqs; ++s) {
+                    outs[s] = build_attn_mha(qstk[s], kstk[s], kstk[s], nullptr, mstk[s],
+                            layer.attn_sinks, nullptr, nullptr, kq_scale, il);
+                }
+                // Recombine the per-stream outputs back into [.., n_tokens] (streams
+                // occupy contiguous token blocks in slab order).
+                cur = outs[0];
+                for (int s = 1; s < (int) n_seqs; ++s) {
+                    cur = ggml_concat(ctx0, cur, outs[s], 1);
+                }
             }
             cb(cur, "kqv_out", il);
         } else {
