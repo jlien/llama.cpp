@@ -1211,9 +1211,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // This gives prefill pipeline AND decode replay without rotating a
     // reused/CUDA-graph-captured graph across copies (which would read stale
     // per-copy inputs).
-    // Kill-switch (env DSV4_NO_PREFILL_REUSE): revert prefill to the always-rebuild
-    // path (the pre-fix baseline) for A/B on the same binary.
-    static const bool prefill_reuse_disable = getenv("DSV4_NO_PREFILL_REUSE") != nullptr;
+    // EXPERIMENTAL, OFF BY DEFAULT (opt-in env DSV4_PREFILL_REUSE=1). Reuse+re-split
+    // of prefill graphs to pipeline concurrent prefill. KNOWN-BROKEN: re-splitting an
+    // already-allocated reused graph aborts in ggml_backend_sched_split_graph
+    // ("pre-allocated tensor ... in a buffer that cannot run the operation") because
+    // intermediate tensors keep their prior per-copy buffer binding. Needs the
+    // N-result ring (build+split each copy once, rotate by replay) instead. Default
+    // off so a plain build of this branch runs the safe baseline rebuild path.
+    static const bool prefill_reuse_enable = getenv("DSV4_PREFILL_REUSE") != nullptr;
 
     const bool can_reuse = !graph_reuse_disable && res->can_reuse(gparams);
     const bool is_decode = ubatch.n_seq_tokens == 1;
@@ -1230,7 +1235,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
-    } else if (can_reuse && !prefill_reuse_disable) {
+    } else if (can_reuse && prefill_reuse_enable) {
         // PREFILL topology-reuse pipeline: the graph topology is identical to the
         // previous ubatch (can_reuse updated only the input memory contexts), so
         // DO NOT rebuild it - model.build_graph is CPU-serial and starves the GPUs,
