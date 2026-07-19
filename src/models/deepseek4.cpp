@@ -213,6 +213,20 @@ enum class dsv4_mask_kind {
     // (rows beyond n_comp_visible are zero in the cache and would relu-score
     // 0.0, potentially outranking real rows -> mask them to -INF before top-k).
     COMPRESS_BUCKET,
+    // Increment 2 (dense ratio-4 pad-only mask): a NON-causal mask keyed ONLY on
+    // n_comp_visible (NOT per-query position). P[i,q] = (i < n_comp_visible) ? 0
+    // : -INF, uniform across all queries q. Added to the indexer scores BEFORE
+    // the argsort in the DENSE from_topk prefill path so the bucketed padding
+    // rows [n_comp_visible, nc_idx_pf) sink to -INF and sort strictly below every
+    // future-real row (score -1e9+delta): padding never displaces a real row in
+    // the top-512, and if selected at all (<512 reals) from_topk's
+    // step(-INF+1e30)=0 masks it to -1e9 -> exp=0 (zero softmax contribution).
+    // Unlike COMPRESS_BUCKET (causal fill_compress_causal, which also masks the
+    // future-REAL rows and thereby "fixes" the baseline leak -> diverges), this
+    // touches ONLY the padding rows and leaves every real row at its baseline
+    // score, preserving the future-attending leak bit-for-bit. The visible width
+    // n_comp_visible is carried in the entry's n_comp field.
+    COMPRESS_PAD,
 };
 
 struct dsv4_mask_entry {
@@ -594,6 +608,13 @@ public:
                     // of the bucket stays -INF (the data() init). Same fill logic.
                     fill_compress_causal(data, n0, n1, mask.ratio, 0, ubatch);
                     break;
+                case dsv4_mask_kind::COMPRESS_PAD:
+                    // Pad-only: rows [0, n_comp_visible) = 0, [n_comp_visible, n0)
+                    // stay -INF (the data() init), UNIFORM across queries. Keyed
+                    // on the stored n_comp_visible (mask.n_comp), NOT per-query
+                    // pos -> leaves the real (incl. causally future) rows at 0.
+                    fill_pad_only(data, n0, n1, mask.n_comp);
+                    break;
                 case dsv4_mask_kind::ATTN_STATIC:
                     fill_raw_window(data, n0, n1, mask.window, ubatch);
                     fill_compress_causal(data, n0, n1, mask.ratio, mask.n_raw, ubatch);
@@ -784,6 +805,11 @@ public:
                 case dsv4_mask_kind::COMPRESS_BUCKET:
                     want_n0 = std::min<int64_t>(GGML_PAD(ncv, m.window), m.n_comp);
                     break;
+                // Pad-only mask is only ever built under cs_prefill, which keeps
+                // can_reuse FALSE (note_comp_width records the UNBUCKETED width so
+                // the widths-loop above already fails). Never expected to be
+                // reuse-checked; fail safe (rebuild) if it ever is.
+                case dsv4_mask_kind::COMPRESS_PAD:   return false;
                 default:                              return false;
             }
             if (m.tensor->ne[0] != want_n0) {
@@ -842,6 +868,25 @@ private:
 
             for (int64_t ic = 0; ic < std::min<int64_t>(n_comp, n_visible); ++ic) {
                 data[iq*n0 + offset + ic] = 0.0f;
+            }
+        }
+    }
+
+    // Increment 2 pad-only fill: P[i,q] = (i < n_visible) ? 0 : -INF, UNIFORM
+    // across queries q. data is pre-initialized to -INF; set the visible rows
+    // [0, n_visible) to 0. Intentionally NOT per-query (unlike
+    // fill_compress_causal): it masks ONLY the bucket padding rows and leaves
+    // every real row (including causally future ones) untouched, so the dense
+    // from_topk future-attending leak is preserved byte-exact.
+    static void fill_pad_only(
+            std::vector<float> & data,
+            int64_t              n0,
+            int64_t              n1,
+            int64_t              n_visible) {
+        const int64_t nv = std::min<int64_t>(std::max<int64_t>(n_visible, 0), n0);
+        for (int64_t iq = 0; iq < n1; ++iq) {
+            for (int64_t ic = 0; ic < nv; ++ic) {
+                data[iq*n0 + ic] = 0.0f;
             }
         }
     }
@@ -3293,20 +3338,22 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 v_all = k_raw;
                 attn_mask = inp_attn->self_kq_mask_swa;
 
-                // ---- Increment 1: PREFILL read-side width bucketing ----
+                // ---- PREFILL read-side width bucketing (Inc 1 + Inc 2) ----
                 // cs_prefill is a strictly PARALLEL n_tokens>1 admission: the decode
                 // const-shape flags (cs_infra_ok / use_const_shape / use_topk_gather) stay
                 // n_tokens==1 and untouched. Bucket the compressed-row READ width to a
-                // DSV4_CS_BUCKET multiple ONLY where the padding rows [n_comp_visible,
-                // nc_idx_pf) provably contribute exactly zero: (a) ratio-128 dense causal
-                // mask, padding masked -1e9 + zero cache -> exp(-1e9)=0; (b) ratio-4
-                // SPARSE-FA chunks, comp mask read THROUGH the top-k index list so padding
-                // (score -1e9, far below visible reals) is never selected. ratio-4 DENSE
-                // from_topk chunks are NOT bucketed (nc_idx_pf == n_comp_visible): the
-                // from_topk -1e30 valid-threshold does not sink the GPU mask -1e9 padding
-                // below negative-scored real rows, so bucketing there would pollute the
-                // softmax and diverge from the future-attending baseline; kept on the exact
-                // legacy width. can_reuse stays FALSE: note_comp_width() still records the
+                // DSV4_CS_BUCKET multiple so it is const within a bucket. Padding rows
+                // [n_comp_visible, nc_idx_pf) provably contribute exactly zero on EVERY
+                // cs_prefill path: (a) ratio-128 dense causal mask, padding masked -1e9 +
+                // zero cache -> exp(-1e9)=0; (b) ratio-4 SPARSE-FA chunks, comp mask read
+                // THROUGH the top-k index list so padding (score -1e9, far below the 512
+                // visible reals) is never selected; (c) Increment 2: ratio-4 DENSE
+                // from_topk chunks, made byte-exact by the pad-only mask below (padding
+                // sunk to -INF pre-argsort -> never displaces a real row, and if selected
+                // -> from_topk step(-INF+1e30)=0 -> -1e9 -> exp=0). Every n_tokens>1
+                // ratio-4 prompt chunk goes through the from_topk else branch (sparse or
+                // dense), so a single unconditional bucket covers ratio-4; ratio-128 always
+                // buckets too. can_reuse stays FALSE: note_comp_width() still records the
                 // UNBUCKETED n_comp_visible so the reuse width-check fails every ubatch and
                 // the baked write-side (comp_pos / store row) values remain correct.
                 const bool cs_prefill = dsv4_constant_shape_enabled()
@@ -3314,26 +3361,13 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                     && !dsv4_gpu_masks_disabled()
                     && n_tokens > 1 && chunk_aligned
                     && n_comp_visible > 0 && !cs_pair;
-                bool pf_do_bucket = false;
-                if (cs_prefill) {
-                    if (compress_ratio == 128) {
-                        pf_do_bucket = true;
-                    } else {
-                        // ratio 4: bucket iff this chunk takes the sparse-FA path
-                        // (mirror the sparse_fa gate computed further below).
-                        const int64_t pf_top_k = std::min<int64_t>(hparams.indexer_top_k, n_comp_visible);
-                        const int64_t pf_n_raw = k_raw->ne[2];
-                        const int64_t pf_fa_w  = pf_n_raw + n_comp_visible;
-                        const int64_t pf_fa_wp = GGML_PAD(pf_fa_w, 256);
-                        const int     pf_sfa   = dsv4_sparse_fa_mode();
-                        const int64_t pf_n_sel = pf_sfa == 2 ? pf_fa_w : pf_n_raw + pf_top_k;
-                        const bool    pf_selok = pf_n_sel % 32 == 0 || pf_fa_wp > pf_fa_w;
-                        pf_do_bucket = pf_sfa > 0 && cparams.flash_attn
-                            && pf_fa_wp >= 8192 && pf_selok;
-                    }
-                }
+                const bool pf_do_bucket = cs_prefill;
+                // Cap-edge fix: GGML_PAD can round below n_comp_visible only via the
+                // n_comp_cache-1 cap; std::max keeps nc_idx_pf >= n_comp_visible so the
+                // read never drops a visible row.
                 const int64_t nc_idx_pf = pf_do_bucket
-                    ? std::min<int64_t>(GGML_PAD(n_comp_visible, DSV4_CS_BUCKET), n_comp_cache - 1)
+                    ? std::max<int64_t>(n_comp_visible,
+                        std::min<int64_t>(GGML_PAD(n_comp_visible, DSV4_CS_BUCKET), n_comp_cache - 1))
                     : n_comp_visible;
                 if (pf_do_bucket && dsv4_cs_prefill_debug()) {
                     GGML_ASSERT(nc_idx_pf >= n_comp_visible && nc_idx_pf < n_comp_cache);
@@ -3533,7 +3567,43 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                 // plain all-zero mask of constant shape.
                                 comp_mask = dsv4_new_filled_2d(ctx0, top_k, n_tokens, 0.0f);
                             } else {
-                                const int top_k = std::min<int64_t>(hparams.indexer_top_k, n_comp_visible);
+                                // Increment 2: pad-only mask makes the DENSE
+                                // from_topk path byte-exact over the bucketed
+                                // nc_idx_pf width. The padding rows [n_comp_visible,
+                                // nc_idx_pf) of index_scores are (relu-score +
+                                // GPU-causal -1e9) ~ -1e9 -- COMPARABLE to the
+                                // future-real rows (-1e9+delta), so without this
+                                // they could displace a real row in the top-512 and
+                                // diverge from baseline. Adding P (-INF on padding,
+                                // 0 on real rows, uniform across queries) BEFORE the
+                                // argsort sinks padding strictly below every real
+                                // row -> the top-512 SET and the future-attending
+                                // leak are preserved bit-for-bit. from_topk reads
+                                // this same (P-added) index_scores, so a selected
+                                // padding row scores -INF -> step(-INF+1e30)=0 ->
+                                // mask -1e9 -> exp=0. No-op on the sparse path
+                                // (padding already far below the 512 reals) and
+                                // skipped entirely when not bucketing.
+                                if (pf_do_bucket) {
+                                    ggml_tensor * pad_mask = get_dsv4_inputs()->add_mask(ctx0,
+                                            dsv4_mask_kind::COMPRESS_PAD,
+                                            nc_idx_pf, n_tokens,
+                                            0, n_comp_visible, 0, compress_ratio,
+                                            "dsv4_idx_score_pad_mask");
+                                    index_scores = ggml_add(ctx0, index_scores, pad_mask);
+                                    if (dsv4_cs_prefill_debug()) {
+                                        GGML_ASSERT(index_scores->ne[0] == nc_idx_pf &&
+                                                    pad_mask->ne[0] == nc_idx_pf &&
+                                                    pad_mask->ne[1] == n_tokens);
+                                    }
+                                }
+                                // top_k = min(512, nc_idx_pf): identical to
+                                // min(512, n_comp_visible) when not bucketing
+                                // (nc_idx_pf == n_comp_visible) and == 512 when
+                                // bucketing (nc_idx_pf >= 2048); the sparse path
+                                // always has n_comp_visible >= 512 so top_k stays
+                                // 512 there (no Inc-1 regression).
+                                const int top_k = std::min<int64_t>(hparams.indexer_top_k, nc_idx_pf);
                                 ggml_tensor * topk = ggml_argsort_top_k(ctx0, index_scores, top_k);
                                 cb(topk, "indexer_topk", il);
 
