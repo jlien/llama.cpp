@@ -1086,7 +1086,12 @@ static ggml_tensor * dsv4_store_cache_rows(
         // (no DCE on non-boundary tokens) -> the decode graph topology is
         // depth-invariant so CUDA graphs REPLAY across compression boundaries.
         // set_rows is layer-split-safe (cache+src co-located on one GPU).
-        ggml_tensor * src1 = ggml_reshape_2d(ctx, ggml_cont(ctx, src), cache->ne[0], 1);
+        // Rows to store = number of row indices. Decode passes a [1] scalar index
+        // (single-row set_rows, layer-split-safe: cache+src co-located on one GPU).
+        // Prefill (cs_prefill, Inc 3b) passes an [n_comp] index vector derived from
+        // inp_pos -> multi-row set_rows (input-driven store target, replay-safe).
+        const int64_t nr = row_idx->ne[0];
+        ggml_tensor * src1 = ggml_reshape_2d(ctx, ggml_cont(ctx, src), cache->ne[0], nr);
         ggml_tensor * updated = ggml_set_rows(ctx, cache, src1, row_idx);
         ggml_build_forward_expand(gf, updated);
         return updated;
@@ -1809,7 +1814,9 @@ static dsv4_decode_compressor dsv4_build_compressor_chunk_batched(
         int64_t              compress_ratio,
         int                  rope_type,
         const dsv4_rope_cfg & rope_cfg,
-        float                norm_eps) {
+        float                norm_eps,
+        ggml_tensor        * inp_pos    = nullptr,
+        bool                 cs_prefill = false) {
     const dsv4_state_layout layout = dsv4_make_state_layout(compress_ratio, head_dim);
     const int64_t n_comp = n_tokens / compress_ratio;
     const int64_t coff   = compress_ratio == 4 ? 2 : 1;
@@ -1880,10 +1887,23 @@ static dsv4_decode_compressor dsv4_build_compressor_chunk_batched(
     kv_comp = ggml_mul(ctx, kv_comp, norm);
     kv_comp = ggml_reshape_3d(ctx, kv_comp, head_dim, 1, n_comp);
 
-    // RoPE positions of the emitted rows = first token of each window.
-    ggml_tensor * comp_pos = ggml_arange(ctx, (float) first_pos,
-            (float) (first_pos + n_comp * compress_ratio), (float) compress_ratio);
-    comp_pos = ggml_cast(ctx, comp_pos, GGML_TYPE_I32);
+    // RoPE positions of the emitted rows = first token of each window. Under
+    // cs_prefill (Inc 3a) this is a strided view of the LIVE inp_pos input rather
+    // than a baked arange, so a replayed graph (Inc 4) re-runs with the current
+    // ubatch positions. Byte-identical to the arange for contiguous prefill:
+    // inp_pos[i*ratio] == first_pos + i*ratio (chunk_aligned guarantees this).
+    ggml_tensor * comp_pos;
+    if (cs_prefill) {
+        GGML_ASSERT(inp_pos != nullptr);
+        comp_pos = ggml_reshape_1d(ctx,
+                ggml_cont(ctx, ggml_view_2d(ctx, inp_pos, 1, n_comp,
+                        compress_ratio * sizeof(int32_t), 0)),
+                n_comp);
+    } else {
+        comp_pos = ggml_arange(ctx, (float) first_pos,
+                (float) (first_pos + n_comp * compress_ratio), (float) compress_ratio);
+        comp_pos = ggml_cast(ctx, comp_pos, GGML_TYPE_I32);
+    }
     kv_comp = dsv4_apply_rope_tail(ctx, kv_comp, comp_pos,
             head_dim, 1, n_comp, n_rot, rope_type,
             rope_cfg.n_ctx_orig, rope_cfg.freq_base, rope_cfg.freq_scale,
@@ -3267,6 +3287,47 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 } else {
                 // ---- legacy single-token / generic multi-token decode ----
 
+                // ---- PREFILL const-shape gate (hoisted for write-side, Inc 1-3) ----
+                // cs_prefill: parallel n_tokens>1 admission (decode const-shape flags
+                // stay n_tokens==1, untouched). Hoisted above the compressor + store so
+                // the WRITE side is input-driven under the same gate: comp_pos becomes a
+                // strided view of the live inp_pos (Inc 3a) and the store uses a multi-row
+                // set_rows keyed on pf_comp_row (Inc 3b). Read-side bucketing to nc_idx_pf
+                // (Inc 1-2) is unchanged. can_reuse stays FALSE; with the graph rebuilt
+                // fresh each ubatch these input-driven forms are byte-exact vs the
+                // previous baked arange / baked store offset.
+                const bool cs_prefill = dsv4_constant_shape_enabled()
+                    && dsv4_cs_prefill_enabled()
+                    && !dsv4_gpu_masks_disabled()
+                    && n_tokens > 1 && chunk_aligned
+                    && n_comp_visible > 0 && !cs_pair;
+                const bool pf_do_bucket = cs_prefill;
+                // Cap-edge fix: GGML_PAD can round below n_comp_visible only via the
+                // n_comp_cache-1 cap; std::max keeps nc_idx_pf >= n_comp_visible so the
+                // read never drops a visible row.
+                const int64_t nc_idx_pf = pf_do_bucket
+                    ? std::max<int64_t>(n_comp_visible,
+                        std::min<int64_t>(GGML_PAD(n_comp_visible, DSV4_CS_BUCKET), n_comp_cache - 1))
+                    : n_comp_visible;
+                if (pf_do_bucket && dsv4_cs_prefill_debug()) {
+                    GGML_ASSERT(nc_idx_pf >= n_comp_visible && nc_idx_pf < n_comp_cache);
+                }
+                // Inc 3b: [n_comp] row-index vector for the multi-row compressor store,
+                // derived from the LIVE inp_pos so a replayed graph writes the correct
+                // cache rows instead of a baked byte offset. row[i] = inp_pos[i*ratio]/ratio
+                // = n_comp_before + i (byte-identical for contiguous prefill; ratio is a
+                // power of 2 so /ratio is exact in F32). set_rows needs F32 src + I32 idx.
+                ggml_tensor * pf_comp_row = nullptr;
+                if (cs_prefill) {
+                    const int64_t n_comp_store = n_comp_visible - n_comp_before;
+                    ggml_tensor * pr = ggml_view_2d(ctx0, inp_pos, 1, n_comp_store,
+                            compress_ratio * sizeof(int32_t), 0);   // strided [1,n_store] I32
+                    pr = ggml_cast(ctx0, pr, GGML_TYPE_F32);        // -> contiguous F32
+                    pr = ggml_reshape_1d(ctx0, pr, n_comp_store);
+                    pr = ggml_scale(ctx0, pr, 1.0f / (float) compress_ratio);
+                    pf_comp_row = ggml_cast(ctx0, pr, GGML_TYPE_I32);
+                }
+
                 ggml_tensor * attn_ape_idx = n_tokens == 1
                     ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, 0, "dsv4_attn_ape_idx") : nullptr;
                 ggml_tensor * attn_row_idx = n_tokens == 1
@@ -3305,7 +3366,9 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                             compress_ratio,
                             rope_type,
                             rope_cfg,
-                            norm_rms_eps)
+                            norm_rms_eps,
+                            inp_pos,
+                            cs_prefill)
                     : dsv4_build_compressor_decode_chunk(ctx0, cur,
                             prev_attn_kv_state,
                             prev_attn_sc_state,
@@ -3329,7 +3392,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 if (dec.kv_comp != nullptr) {
                     dec.kv_comp = ggml_dsv4_fp8_kv_quantize(ctx0, dec.kv_comp, n_rot);
                     attn_k_cache_stored = store_attn_cache_rows(dec.kv_comp, n_comp_before, n_comp_visible - n_comp_before,
-                            cs_compressor ? cs_comp_row : nullptr);
+                            cs_prefill ? pf_comp_row : (cs_compressor ? cs_comp_row : nullptr));
                 }
 
                 ggml_tensor * k_raw = dsv4_kv_single_stream(ctx0, mctx_swa->get_k(ctx0, il));
@@ -3356,22 +3419,8 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 // buckets too. can_reuse stays FALSE: note_comp_width() still records the
                 // UNBUCKETED n_comp_visible so the reuse width-check fails every ubatch and
                 // the baked write-side (comp_pos / store row) values remain correct.
-                const bool cs_prefill = dsv4_constant_shape_enabled()
-                    && dsv4_cs_prefill_enabled()
-                    && !dsv4_gpu_masks_disabled()
-                    && n_tokens > 1 && chunk_aligned
-                    && n_comp_visible > 0 && !cs_pair;
-                const bool pf_do_bucket = cs_prefill;
-                // Cap-edge fix: GGML_PAD can round below n_comp_visible only via the
-                // n_comp_cache-1 cap; std::max keeps nc_idx_pf >= n_comp_visible so the
-                // read never drops a visible row.
-                const int64_t nc_idx_pf = pf_do_bucket
-                    ? std::max<int64_t>(n_comp_visible,
-                        std::min<int64_t>(GGML_PAD(n_comp_visible, DSV4_CS_BUCKET), n_comp_cache - 1))
-                    : n_comp_visible;
-                if (pf_do_bucket && dsv4_cs_prefill_debug()) {
-                    GGML_ASSERT(nc_idx_pf >= n_comp_visible && nc_idx_pf < n_comp_cache);
-                }
+                // cs_prefill / pf_do_bucket / nc_idx_pf / pf_comp_row are hoisted to
+                // the top of this else block (just above the compressor/store).
 
                 if (n_comp_visible > 0) {
                     // Read the POST-STORE cache tensor when this token wrote it, so
@@ -3448,7 +3497,9 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                     compress_ratio,
                                     rope_type,
                                     rope_cfg,
-                                    norm_rms_eps)
+                                    norm_rms_eps,
+                                    inp_pos,
+                                    cs_prefill)
                             : dsv4_build_compressor_decode_chunk(ctx0, cur,
                                     prev_index_kv_state,
                                     prev_index_sc_state,
@@ -3471,7 +3522,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                         ggml_tensor * index_k_cache_stored = nullptr;
                         if (index_dec.kv_comp != nullptr) {
                             index_k_cache_stored = store_index_cache_rows(index_dec.kv_comp, n_comp_before, n_comp_visible - n_comp_before,
-                                    cs_compressor ? cs_comp_row : nullptr);
+                                    cs_prefill ? pf_comp_row : (cs_compressor ? cs_comp_row : nullptr));
                         }
 
                         if (n_tokens == 1 && n_comp_visible <= hparams.indexer_top_k) {
