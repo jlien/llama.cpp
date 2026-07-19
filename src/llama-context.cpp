@@ -1211,15 +1211,51 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // This gives prefill pipeline AND decode replay without rotating a
     // reused/CUDA-graph-captured graph across copies (which would read stale
     // per-copy inputs).
-    const bool reuse_ok = ubatch.n_seq_tokens == 1;
-    if (!graph_reuse_disable && reuse_ok && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+    // Kill-switch (env DSV4_NO_PREFILL_REUSE): revert prefill to the always-rebuild
+    // path (the pre-fix baseline) for A/B on the same binary.
+    static const bool prefill_reuse_disable = getenv("DSV4_NO_PREFILL_REUSE") != nullptr;
 
+    const bool can_reuse = !graph_reuse_disable && res->can_reuse(gparams);
+    const bool is_decode = ubatch.n_seq_tokens == 1;
+
+    if (can_reuse && is_decode) {
+        //LLAMA_LOG_DEBUG("%s: reusing previous graph (decode replay)\n", __func__);
+
+        // DECODE pure-replay: reuse the same scheduler copy + CUDA-graph capture.
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
+        }
+
+        n_reused++;
+    } else if (can_reuse && !prefill_reuse_disable) {
+        // PREFILL topology-reuse pipeline: the graph topology is identical to the
+        // previous ubatch (can_reuse updated only the input memory contexts), so
+        // DO NOT rebuild it - model.build_graph is CPU-serial and starves the GPUs,
+        // the measured cause of the ~3x concurrent-prefill blowup. Reuse the built
+        // graph but re-split it through the scheduler: ggml_backend_sched_reset +
+        // alloc_graph advances sched->cur_copy to the NEXT pipeline copy (the
+        // GGML_SCHED_MAX_COPIES ring) and compute_splits then uses PER-COPY event
+        // waits instead of the full ggml_backend_sched_synchronize barrier, so
+        // consecutive prefill ubatches pipeline across the 4-GPU layer split.
+        //
+        // Safety: re-splitting assigns fresh split-graph uids, so the CUDA backend's
+        // uid fast-path is skipped and ggml_cuda_graph_update_required re-checks node
+        // src data pointers (detecting the rotated copy) - no stale-pointer replay.
+        // Multi-token prefill ubatches also fail ggml_cuda_graph_check_compability
+        // (large MUL_MAT_ID batch), so they execute eagerly with live pointers.
+        // NOTE: do NOT res->reset() here - that would free the graph we are reusing.
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        gf = res->get_gf();
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate graph (prefill reuse)\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
         }
 
         n_reused++;
