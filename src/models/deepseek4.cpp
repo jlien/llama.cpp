@@ -960,6 +960,22 @@ static ggml_tensor * dsv4_view_cols(
     return ggml_view_2d(ctx, x, n0, n1, x->nb[1], off1*x->nb[1] + off0*x->nb[0]);
 }
 
+// Stream-batched dsv4_view_cols: same [off0,off1] window into dims 0/1, but
+// KEEPS the stream axis (dim2 = n_streams) so the compressor state ops run over
+// all streams at once. n0/n1 index dims 0/1 within EACH stream; dim2 strides by
+// x->nb[2]. Equivalent to dsv4_view_cols per stream, stacked.
+static ggml_tensor * dsv4_view_cols_3d(
+        ggml_context * ctx,
+        ggml_tensor  * x,
+        int64_t        n0,
+        int64_t        n1,
+        int64_t        n_streams,
+        int64_t        off0,
+        int64_t        off1) {
+    return ggml_view_3d(ctx, x, n0, n1, n_streams, x->nb[1], x->nb[2],
+            off1*x->nb[1] + off0*x->nb[0]);
+}
+
 static ggml_tensor * dsv4_view_state_segment(
         ggml_context * ctx,
         ggml_tensor  * state,
@@ -1413,18 +1429,24 @@ static ggml_tensor * dsv4_pool_decode_state(
         int64_t        n_rot,
         int            rope_type,
         const dsv4_rope_cfg & rope_cfg,
-        float          norm_eps) {
+        float          norm_eps,
+        int64_t        n_streams = 1) {
+    // n_streams>1: kv/score are [head_dim, n_rows, n_streams] (stream-batched);
+    // the transpose keeps dim2, softmax_pool_ratio pools per (head_dim,stream)
+    // and its trailing reshape already yields [head_dim, n_streams]; the rope
+    // tail treats the streams as n_streams "tokens" with per-stream `pos`.
+    // n_streams==1 is byte-identical to the original single-stream path.
     const int64_t n_rows = kv->ne[1];
-    kv    = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, kv)),    n_rows, head_dim, 1);
-    score = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, score)), n_rows, head_dim, 1);
+    kv    = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, kv)),    n_rows, head_dim, n_streams);
+    score = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, score)), n_rows, head_dim, n_streams);
 
-    ggml_tensor * pooled = dsv4_softmax_pool_ratio(ctx, kv, score);
+    ggml_tensor * pooled = dsv4_softmax_pool_ratio(ctx, kv, score);   // -> [head_dim, n_streams]
     pooled = ggml_rms_norm(ctx, pooled, norm_eps);
     pooled = ggml_mul(ctx, pooled, norm);
-    pooled = ggml_reshape_3d(ctx, pooled, head_dim, 1, 1);
+    pooled = ggml_reshape_3d(ctx, pooled, head_dim, 1, n_streams);
 
     return dsv4_apply_rope_tail(ctx, pooled, pos,
-            head_dim, 1, 1, n_rot, rope_type,
+            head_dim, 1, n_streams, n_rot, rope_type,
             rope_cfg.n_ctx_orig, rope_cfg.freq_base, rope_cfg.freq_scale,
             rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast, rope_cfg.beta_slow, false);
 }
@@ -1445,7 +1467,8 @@ static dsv4_decode_compressor dsv4_build_compressor_decode_projected(
         float                norm_eps,
         ggml_tensor        * row_idx,
         ggml_tensor        * comp_pos_idx = nullptr,
-        ggml_tensor        * boundary_flag = nullptr);
+        ggml_tensor        * boundary_flag = nullptr,
+        int64_t              n_streams = 1);
 
 static dsv4_decode_compressor dsv4_build_compressor_decode(
         ggml_context       * ctx,
@@ -1466,11 +1489,16 @@ static dsv4_decode_compressor dsv4_build_compressor_decode(
         ggml_tensor        * ape_idx = nullptr,
         ggml_tensor        * row_idx = nullptr,
         ggml_tensor        * comp_pos_idx = nullptr,
-        ggml_tensor        * boundary_flag = nullptr) {
+        ggml_tensor        * boundary_flag = nullptr,
+        int64_t              n_streams = 1) {
+    // n_streams>1 (stream-batched decode): x is [n_embd, n_streams] (1 token per
+    // stream), ape_idx is [n_streams] (per-stream pos%ratio row). The matmuls +
+    // get_rows batch over the stream axis; kv_cur/sc_cur become [width,1,n_streams]
+    // for the batched state write in _projected. n_streams==1 is byte-identical.
     const dsv4_state_layout layout = dsv4_make_state_layout(compress_ratio, head_dim);
     const int64_t pos_mod = pos % compress_ratio;
 
-    ggml_tensor * kv_cur = ggml_mul_mat(ctx, wkv, x);       // [width, 1]
+    ggml_tensor * kv_cur = ggml_mul_mat(ctx, wkv, x);       // [width, n_streams]
     ggml_tensor * sc_cur = ggml_mul_mat(ctx, wgate, x);
     ggml_tensor * ape_f  = ape->type == GGML_TYPE_F32 ? ape : ggml_cast(ctx, ape, GGML_TYPE_F32);
     // APE row select: use a refreshed index input (get_rows) so the graph can be
@@ -1479,6 +1507,11 @@ static dsv4_decode_compressor dsv4_build_compressor_decode(
         ? ggml_get_rows(ctx, ape_f, ape_idx)
         : ggml_view_2d(ctx, ape_f, layout.width, 1, ape_f->nb[1], pos_mod*ape_f->nb[1]);
     sc_cur = ggml_add(ctx, sc_cur, ape_row);
+    if (n_streams > 1) {
+        // -> [width, 1, n_streams] so the state ring write is a batched set_rows.
+        kv_cur = ggml_reshape_3d(ctx, kv_cur, layout.width, 1, n_streams);
+        sc_cur = ggml_reshape_3d(ctx, sc_cur, layout.width, 1, n_streams);
+    }
 
     return dsv4_build_compressor_decode_projected(ctx,
             kv_cur, sc_cur,
@@ -1486,7 +1519,7 @@ static dsv4_decode_compressor dsv4_build_compressor_decode(
             norm,
             head_dim, n_rot, pos, compress_ratio,
             rope_type, rope_cfg, norm_eps, row_idx,
-            comp_pos_idx, boundary_flag);
+            comp_pos_idx, boundary_flag, n_streams);
 }
 
 static dsv4_decode_compressor dsv4_build_compressor_decode_projected(
@@ -1505,7 +1538,14 @@ static dsv4_decode_compressor dsv4_build_compressor_decode_projected(
         float                norm_eps,
         ggml_tensor        * row_idx,
         ggml_tensor        * comp_pos_idx,
-        ggml_tensor        * boundary_flag) {
+        ggml_tensor        * boundary_flag,
+        int64_t              n_streams) {
+    // n_streams>1: prev_kv_state/prev_score_state are [width, rows, n_streams]
+    // (stream-batched recurrent state); kv_cur/sc_cur are [width, 1, n_streams];
+    // row_idx is [1, n_streams] (per-stream ring row) so the ring write is a
+    // batched set_rows; boundary_flag is [1,1,n_streams] and broadcasts over the
+    // blend; the pool runs over all streams. n_streams==1 is byte-identical.
+    const bool batched = n_streams > 1;
     const dsv4_state_layout layout = dsv4_make_state_layout(compress_ratio, head_dim);
     const int64_t pos_mod = pos % compress_ratio;
     const int64_t row = compress_ratio == 4 ? compress_ratio + pos_mod : pos_mod;
@@ -1565,16 +1605,22 @@ static dsv4_decode_compressor dsv4_build_compressor_decode_projected(
         ggml_tensor * score_pool;
 
         if (compress_ratio == 4) {
-            ggml_tensor * kv_prev = dsv4_view_cols(ctx, kv_state,    head_dim, compress_ratio, 0,        0);
-            ggml_tensor * kv_curr = dsv4_view_cols(ctx, kv_state,    head_dim, compress_ratio, head_dim, compress_ratio);
-            ggml_tensor * sc_prev = dsv4_view_cols(ctx, score_state, head_dim, compress_ratio, 0,        0);
-            ggml_tensor * sc_curr = dsv4_view_cols(ctx, score_state, head_dim, compress_ratio, head_dim, compress_ratio);
+            ggml_tensor * kv_prev = batched ? dsv4_view_cols_3d(ctx, kv_state,    head_dim, compress_ratio, n_streams, 0,        0)
+                                            : dsv4_view_cols   (ctx, kv_state,    head_dim, compress_ratio,            0,        0);
+            ggml_tensor * kv_curr = batched ? dsv4_view_cols_3d(ctx, kv_state,    head_dim, compress_ratio, n_streams, head_dim, compress_ratio)
+                                            : dsv4_view_cols   (ctx, kv_state,    head_dim, compress_ratio,            head_dim, compress_ratio);
+            ggml_tensor * sc_prev = batched ? dsv4_view_cols_3d(ctx, score_state, head_dim, compress_ratio, n_streams, 0,        0)
+                                            : dsv4_view_cols   (ctx, score_state, head_dim, compress_ratio,            0,        0);
+            ggml_tensor * sc_curr = batched ? dsv4_view_cols_3d(ctx, score_state, head_dim, compress_ratio, n_streams, head_dim, compress_ratio)
+                                            : dsv4_view_cols   (ctx, score_state, head_dim, compress_ratio,            head_dim, compress_ratio);
 
             kv_pool    = ggml_concat(ctx, kv_prev, kv_curr, 1);
             score_pool = ggml_concat(ctx, sc_prev, sc_curr, 1);
 
-            ggml_tensor * shifted_kv    = dsv4_view_cols(ctx, kv_state,    layout.width, compress_ratio, 0, compress_ratio);
-            ggml_tensor * shifted_score = dsv4_view_cols(ctx, score_state, layout.width, compress_ratio, 0, compress_ratio);
+            ggml_tensor * shifted_kv    = batched ? dsv4_view_cols_3d(ctx, kv_state,    layout.width, compress_ratio, n_streams, 0, compress_ratio)
+                                                  : dsv4_view_cols   (ctx, kv_state,    layout.width, compress_ratio,            0, compress_ratio);
+            ggml_tensor * shifted_score = batched ? dsv4_view_cols_3d(ctx, score_state, layout.width, compress_ratio, n_streams, 0, compress_ratio)
+                                                  : dsv4_view_cols   (ctx, score_state, layout.width, compress_ratio,            0, compress_ratio);
             ggml_tensor * new_kv_state    = ggml_concat(ctx, shifted_kv,    shifted_kv,    1);
             ggml_tensor * new_score_state = ggml_concat(ctx, shifted_score, shifted_score, 1);
             // const_shape: apply the shift only on real boundaries (blend);
@@ -1604,7 +1650,7 @@ static dsv4_decode_compressor dsv4_build_compressor_decode_projected(
             ? comp_pos_idx
             : dsv4_arange_i32(ctx, pos + 1 - compress_ratio, pos + 2 - compress_ratio);
         kv_comp = dsv4_pool_decode_state(ctx, kv_pool, score_pool, norm, comp_pos,
-                head_dim, n_rot, rope_type, rope_cfg, norm_eps);
+                head_dim, n_rot, rope_type, rope_cfg, norm_eps, n_streams);
     }
 
     return { kv_state, score_state, kv_comp };
@@ -2385,6 +2431,70 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
             std::vector<ggml_tensor *> kstk((size_t) n_seqs, nullptr);  // per-stream K (== V, MLA)
             std::vector<ggml_tensor *> mstk((size_t) n_seqs, nullptr);  // per-stream final mask
             std::vector<ggml_tensor *> qstk((size_t) n_seqs, nullptr);  // per-stream q (fallback only)
+
+            // ============================================================
+            // BATCHED compressor/indexer state update. When every stream is a
+            // const-shape fixed-regime decode (ratio-4, 1 tok/stream, past the
+            // first compressed chunk, n_comp_visible <= cs_nc_fixed), run the
+            // compressor + indexer decode ONCE over all streams (stream axis =
+            // dim2) instead of once per stream -> half the small state-update
+            // kernel launches (the launch-bound residual). Each stream's own
+            // scalar inputs (ape row / ring row / comp-pos / boundary) are
+            // concatenated into [n_seqs] vectors; the per-stream loop below then
+            // SLICES the batched result for its (unchanged, proven) state/cache
+            // stores + attention. Falls back to the per-stream compressor when
+            // any stream is prefill / beyond the fixed width / ratio-128, and is
+            // never taken for n_seqs==1. Requires dsv4_build_compressor_decode's
+            // n_streams>1 stream-batched path.
+            const int64_t ms_n_comp_cache = mctx_dsv4->get_dsv4_n_comp(il);
+            const int64_t ms_cs_nc_fixed  = std::min<int64_t>(hparams.indexer_top_k, ms_n_comp_cache);
+            bool ms_batch_comp = dsv4_constant_shape_enabled() && compress_ratio == 4
+                && ms_cs_nc_fixed < ms_n_comp_cache && n_seq_tokens == 1 && n_seqs > 1;
+            for (int s = 0; s < (int) n_seqs && ms_batch_comp; ++s) {
+                const llama_pos fp = ubatch.pos ? ubatch.pos[s] : 0;
+                const llama_pos lp = ubatch.pos ? ubatch.pos[s] : (llama_pos) s;
+                const int64_t   ncv = (lp + 1) / compress_ratio;
+                if (fp == 0 || ncv == 0 || ncv > ms_cs_nc_fixed) ms_batch_comp = false;
+            }
+            dsv4_decode_compressor dec_b{}, idec_b{};
+            if (ms_batch_comp) {
+                const dsv4_state_layout aidx_layout = dsv4_make_state_layout(compress_ratio, hparams.indexer_head_size);
+                const size_t esz = ggml_element_size(prev_kv_state_all);
+                auto seg3d = [&](ggml_tensor * st, int64_t w, int64_t r, int64_t off_elems) {
+                    return ggml_view_3d(ctx0, st, w, r, n_seqs, w * esz, st->nb[1], off_elems * esz);
+                };
+                auto cat = [&](auto b) -> ggml_tensor * {
+                    ggml_tensor * acc = nullptr;
+                    for (int s = 0; s < (int) n_seqs; ++s) acc = acc ? ggml_concat(ctx0, acc, b(s), 0) : b(s);
+                    return acc;   // [n_seqs]
+                };
+                ggml_tensor * ape_b  = cat([&](int s){ return get_dsv4_inputs()->add_index(ctx0, compress_ratio, 0, "dsv4_ms_attn_ape_idx", 0, s); });
+                ggml_tensor * row_b  = cat([&](int s){ return get_dsv4_inputs()->add_index(ctx0, compress_ratio, compress_ratio, "dsv4_ms_attn_row_idx", 0, s); });
+                ggml_tensor * cpos_b = cat([&](int s){ return get_dsv4_inputs()->add_comp_pos_index(ctx0, compress_ratio, "dsv4_ms_cs_comp_pos", 0, s); });
+                ggml_tensor * bnd_b  = cat([&](int s){ return get_dsv4_inputs()->add_boundary_flag(ctx0, compress_ratio, "dsv4_ms_cs_boundary", 0, s); });
+                ggml_tensor * iape_b = cat([&](int s){ return get_dsv4_inputs()->add_index(ctx0, compress_ratio, 0, "dsv4_ms_idx_ape_idx", 0, s); });
+                ggml_tensor * irow_b = cat([&](int s){ return get_dsv4_inputs()->add_index(ctx0, compress_ratio, compress_ratio, "dsv4_ms_idx_row_idx", 0, s); });
+                ggml_tensor * row_b2  = ggml_reshape_2d(ctx0, row_b,  1, n_seqs);          // set_rows idx [1, n_seqs]
+                ggml_tensor * irow_b2 = ggml_reshape_2d(ctx0, irow_b, 1, n_seqs);
+                ggml_tensor * bnd_b3  = ggml_reshape_3d(ctx0, bnd_b, 1, 1, n_seqs);        // blend flag [1,1,n_seqs]
+                const llama_pos any_pos = ubatch.pos ? ubatch.pos[0] : 0;
+                dec_b = dsv4_build_compressor_decode(ctx0, cur,
+                        seg3d(prev_kv_state_all, attn_state_layout.width, attn_state_layout.rows, 0),
+                        seg3d(prev_sc_state_all, attn_state_layout.width, attn_state_layout.rows, 0),
+                        layer.attn_compressor_kv, layer.attn_compressor_gate,
+                        layer.attn_compressor_ape, layer.attn_compressor_norm,
+                        n_embd_head_k, n_rot, any_pos, compress_ratio,
+                        rope_type, rope_cfg, norm_rms_eps,
+                        ape_b, row_b2, cpos_b, bnd_b3, n_seqs);
+                idec_b = dsv4_build_compressor_decode(ctx0, cur,
+                        seg3d(prev_kv_state_all, aidx_layout.width, aidx_layout.rows, attn_state_layout.elems),
+                        seg3d(prev_sc_state_all, aidx_layout.width, aidx_layout.rows, attn_state_layout.elems),
+                        layer.indexer_compressor_kv, layer.indexer_compressor_gate,
+                        layer.indexer_compressor_ape, layer.indexer_compressor_norm,
+                        hparams.indexer_head_size, n_rot, any_pos, compress_ratio,
+                        rope_type, rope_cfg, norm_rms_eps,
+                        iape_b, irow_b2, cpos_b, bnd_b3, n_seqs);
+            }
             for (int s = 0; s < (int) n_seqs; ++s) {
                 const int64_t     tok0      = (int64_t) s * n_seq_tokens;
                 const llama_seq_id seq_id   = ubatch.seq_id[s][0];
@@ -2504,13 +2614,26 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                 use_const_shape, n_comp_visible, should_comp, use_const_shape);
                     }
 
-                    dsv4_decode_compressor dec = dsv4_build_compressor_decode(ctx0, cur_s,
-                            prev_kv_col, prev_sc_col,
-                            layer.attn_compressor_kv, layer.attn_compressor_gate,
-                            layer.attn_compressor_ape, layer.attn_compressor_norm,
-                            n_embd_head_k, n_rot, last_pos, compress_ratio,
-                            rope_type, rope_cfg, norm_rms_eps,
-                            attn_ape_idx, attn_row_idx, cs_comp_pos, cs_boundary);
+                    // Attn compressor: slice the batched result (state axis dim2)
+                    // when batched, else compute per-stream. The slice feeds the
+                    // unchanged per-stream state/cache stores below.
+                    auto slice_s = [&](ggml_tensor * t) -> ggml_tensor * {
+                        return t ? ggml_view_2d(ctx0, t, t->ne[0], t->ne[1], t->nb[1], (size_t) s * t->nb[2]) : nullptr;
+                    };
+                    dsv4_decode_compressor dec{};
+                    if (ms_batch_comp) {
+                        dec.kv_state    = slice_s(dec_b.kv_state);
+                        dec.score_state = slice_s(dec_b.score_state);
+                        dec.kv_comp     = slice_s(dec_b.kv_comp);
+                    } else {
+                        dec = dsv4_build_compressor_decode(ctx0, cur_s,
+                                prev_kv_col, prev_sc_col,
+                                layer.attn_compressor_kv, layer.attn_compressor_gate,
+                                layer.attn_compressor_ape, layer.attn_compressor_norm,
+                                n_embd_head_k, n_rot, last_pos, compress_ratio,
+                                rope_type, rope_cfg, norm_rms_eps,
+                                attn_ape_idx, attn_row_idx, cs_comp_pos, cs_boundary);
+                    }
                     dsv4_store_state_segment(ctx0, gf, dec.kv_state,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, 0);
                     dsv4_store_state_segment(ctx0, gf, dec.score_state, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, 0);
 
@@ -2565,13 +2688,20 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                 ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, 0, "dsv4_ms_idx_ape_idx", 0, s) : nullptr;
                             ggml_tensor * idx_row_idx = cs_scalar
                                 ? get_dsv4_inputs()->add_index(ctx0, compress_ratio, compress_ratio == 4 ? compress_ratio : 0, "dsv4_ms_idx_row_idx", 0, s) : nullptr;
-                            dsv4_decode_compressor idec = dsv4_build_compressor_decode(ctx0, cur_s,
-                                    prev_ikv, prev_isc,
-                                    layer.indexer_compressor_kv, layer.indexer_compressor_gate,
-                                    layer.indexer_compressor_ape, layer.indexer_compressor_norm,
-                                    hparams.indexer_head_size, n_rot, last_pos, compress_ratio,
-                                    rope_type, rope_cfg, norm_rms_eps,
-                                    idx_ape_idx, idx_row_idx, cs_comp_pos, cs_boundary);
+                            dsv4_decode_compressor idec{};
+                            if (ms_batch_comp) {
+                                idec.kv_state    = slice_s(idec_b.kv_state);
+                                idec.score_state = slice_s(idec_b.score_state);
+                                idec.kv_comp     = slice_s(idec_b.kv_comp);
+                            } else {
+                                idec = dsv4_build_compressor_decode(ctx0, cur_s,
+                                        prev_ikv, prev_isc,
+                                        layer.indexer_compressor_kv, layer.indexer_compressor_gate,
+                                        layer.indexer_compressor_ape, layer.indexer_compressor_norm,
+                                        hparams.indexer_head_size, n_rot, last_pos, compress_ratio,
+                                        rope_type, rope_cfg, norm_rms_eps,
+                                        idx_ape_idx, idx_row_idx, cs_comp_pos, cs_boundary);
+                            }
                             dsv4_store_state_segment(ctx0, gf, idec.kv_state,    inp_rs->mctx->get_r_l(il), state_size, rs_head_s, attn_state_layout.elems);
                             dsv4_store_state_segment(ctx0, gf, idec.score_state, inp_rs->mctx->get_s_l(il), state_size, rs_head_s, attn_state_layout.elems);
 
