@@ -404,6 +404,38 @@ public:
         widths.push_back({ ratio, width });
     }
 
+    // Increment 4: prefill comp-width note. Under cs_prefill (do_bucket) the GPU
+    // comp mask is built at the BUCKETED width nc_idx_pf (const within a
+    // DSV4_CS_BUCKET*ratio window), so record that (+bucket/cap) and can_reuse
+    // recomputes it per ubatch (mirrors COMPRESS_BUCKET) -> a dense prefill ubatch
+    // reports reusable within a bucket. Otherwise record the exact growing width
+    // (can_reuse still fails per ubatch, no reuse). For the ratio-4 path also
+    // carry the sparse-FA decision + ingredients so can_reuse forces a rebuild on
+    // a dense<->sparse flip (the sparse-FA read path is not const-shape).
+    void note_comp_width_prefill(int64_t ratio, int64_t ncv, bool do_bucket,
+                                 int64_t nc_idx_pf, int64_t bucket, int64_t cap,
+                                 bool sparse_tracked, bool is_sparse,
+                                 int64_t n_raw, int64_t top_k_cap, int sfa, bool flash) {
+        for (const auto & e : widths) {
+            if (e.ratio == ratio) {
+                return;
+            }
+        }
+        dsv4_width_entry e;
+        e.ratio          = ratio;
+        e.width          = do_bucket ? nc_idx_pf : ncv;
+        e.bucketed       = do_bucket;
+        e.bucket         = bucket;
+        e.cap            = cap;
+        e.sparse_tracked = sparse_tracked;
+        e.is_sparse      = is_sparse;
+        e.n_raw          = n_raw;
+        e.top_k_cap      = top_k_cap;
+        e.sfa            = sfa;
+        e.flash          = flash;
+        widths.push_back(e);
+    }
+
     // Create a 1-element scalar INPUT whose value is recomputed each token from
     // (last_pos, ratio) per `mode` (see dsv4_idx_mode). Shape is constant [1] so
     // the decode graph stays reusable (CUDA graph replay); only DATA refreshes.
@@ -610,10 +642,11 @@ public:
                     break;
                 case dsv4_mask_kind::COMPRESS_PAD:
                     // Pad-only: rows [0, n_comp_visible) = 0, [n_comp_visible, n0)
-                    // stay -INF (the data() init), UNIFORM across queries. Keyed
-                    // on the stored n_comp_visible (mask.n_comp), NOT per-query
-                    // pos -> leaves the real (incl. causally future) rows at 0.
-                    fill_pad_only(data, n0, n1, mask.n_comp);
+                    // stay -INF (the data() init), UNIFORM across queries. The
+                    // visible width is recomputed from the LIVE ubatch (mask.ratio)
+                    // so a REUSED/replayed graph refreshes the padding boundary;
+                    // leaves the real (incl. causally future) rows at 0.
+                    fill_pad_only(data, n0, n1, mask.ratio, ubatch);
                     break;
                 case dsv4_mask_kind::ATTN_STATIC:
                     fill_raw_window(data, n0, n1, mask.window, ubatch);
@@ -777,7 +810,35 @@ public:
         // Chunk graphs with GPU-built masks: rebuild when the visible width
         // changes (see note_comp_width).
         for (const auto & e : widths) {
-            if (e.ratio > 0 && (last_pos + 1) / e.ratio != e.width) {
+            if (e.ratio <= 0) {
+                continue;
+            }
+            const int64_t ncv = (last_pos + 1) / e.ratio;
+            // Sparse-FA mode-flip guard (ratio-4 prefill): recompute the build-time
+            // sparse decision for THIS ubatch exactly as the graph build does. Any
+            // dense<->sparse flip (or a sparse ubatch, which never matches its raw
+            // recorded width below) forces a rebuild -- the sparse-FA path is not
+            // const-shape and must never be replayed.
+            if (e.sparse_tracked) {
+                const int64_t nc_idx = std::max<int64_t>(ncv,
+                    std::min<int64_t>(GGML_PAD(ncv, e.bucket), e.cap));
+                const int64_t top_k  = std::min<int64_t>(e.top_k_cap, nc_idx);
+                const int64_t fa_w   = e.n_raw + ncv;
+                const int64_t fa_wp  = GGML_PAD(fa_w, 256);
+                const int64_t n_sel  = e.sfa == 2 ? fa_w : e.n_raw + top_k;
+                const bool    sel_ok = (n_sel % 32 == 0) || (fa_wp > fa_w);
+                const bool sparse_now = e.sfa > 0 && nt > 1 && e.flash
+                    && fa_wp >= 8192 && sel_ok;
+                if (sparse_now != e.is_sparse) {
+                    if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 width r%lld: sparse flip %d->%d (ncv=%lld) -> rebuild\n", (long long)e.ratio, (int)e.is_sparse, (int)sparse_now, (long long)ncv); fflush(fp); }
+                    return false;
+                }
+            }
+            const int64_t want = e.bucketed
+                ? std::max<int64_t>(ncv, std::min<int64_t>(GGML_PAD(ncv, e.bucket), e.cap))
+                : ncv;
+            if (want != e.width) {
+                if (FILE * fp = dsv4_rudbg_fp()) { fprintf(fp, "  dsv4 width r%lld: ncv=%lld want=%lld != rec=%lld (bucketed=%d) -> rebuild\n", (long long)e.ratio, (long long)ncv, (long long)want, (long long)e.width, (int)e.bucketed); fflush(fp); }
                 return false;
             }
         }
@@ -805,11 +866,15 @@ public:
                 case dsv4_mask_kind::COMPRESS_BUCKET:
                     want_n0 = std::min<int64_t>(GGML_PAD(ncv, m.window), m.n_comp);
                     break;
-                // Pad-only mask is only ever built under cs_prefill, which keeps
-                // can_reuse FALSE (note_comp_width records the UNBUCKETED width so
-                // the widths-loop above already fails). Never expected to be
-                // reuse-checked; fail safe (rebuild) if it ever is.
-                case dsv4_mask_kind::COMPRESS_PAD:   return false;
+                // Pad-only mask (cs_prefill dense ratio-4): bucketed width, const
+                // within a DSV4_CS_BUCKET*ratio window. Recompute nc_idx_pf for the
+                // new ubatch (bucket in m.window, cap in m.n_comp) exactly as the
+                // build does; reuse holds within a bucket, fails at bucket edges.
+                // Data (which rows are -INF) refreshes via set_input on replay.
+                case dsv4_mask_kind::COMPRESS_PAD:
+                    want_n0 = std::max<int64_t>(ncv,
+                        std::min<int64_t>(GGML_PAD(ncv, m.window), m.n_comp));
+                    break;
                 default:                              return false;
             }
             if (m.tensor->ne[0] != want_n0) {
@@ -882,7 +947,18 @@ private:
             std::vector<float> & data,
             int64_t              n0,
             int64_t              n1,
-            int64_t              n_visible) {
+            int64_t              ratio,
+            const llama_ubatch * ubatch) {
+        // Recompute the visible compressed-row width from the LIVE ubatch so a
+        // REPLAYED (reused) graph masks the correct padding rows instead of a
+        // width baked at build. Uniform across queries (pad-only): keyed on the
+        // ubatch's last position, matching the build-time n_comp_visible =
+        // (last_pos+1)/ratio. Byte-identical to the baked width on the build
+        // ubatch; correct for every reused ubatch within the bucket.
+        GGML_ASSERT(ratio > 0);
+        const llama_pos last_pos = (ubatch && ubatch->pos && n1 > 0)
+            ? ubatch->pos[n1 - 1] : (llama_pos)(n1 - 1);
+        const int64_t n_visible = (last_pos + 1) / ratio;
         const int64_t nv = std::min<int64_t>(std::max<int64_t>(n_visible, 0), n0);
         for (int64_t iq = 0; iq < n1; ++iq) {
             for (int64_t ic = 0; ic < nv; ++ic) {
@@ -898,7 +974,22 @@ private:
 
     struct dsv4_width_entry {
         int64_t ratio;
-        int64_t width;
+        int64_t width;      // non-bucketed: raw n_comp_visible; bucketed: nc_idx_pf
+        bool    bucketed = false;
+        int64_t bucket   = 0;   // GGML_PAD bucket size (cs_prefill)
+        int64_t cap      = 0;   // n_comp_cache-1 clamp (cs_prefill)
+        // Inc 4: sparse-FA mode-flip tracking (ratio-4 prefill). The sparse-FA
+        // read path is inherently NON-const-shape (fa_width and the FA index-list
+        // padding grow per ubatch, and the sel-padding gate can flip per ubatch),
+        // so it must NOT be replayed. Record the build-time sparse decision plus
+        // the ingredients to recompute it, so can_reuse rebuilds on a dense<->sparse
+        // flip and never replays a dense graph for a sparse ubatch (or vice versa).
+        bool    sparse_tracked = false;
+        bool    is_sparse      = false;
+        int64_t n_raw          = 0;   // k_raw->ne[2] at build (SWA raw rows, const)
+        int64_t top_k_cap      = 0;   // hparams.indexer_top_k
+        int     sfa            = 0;   // dsv4_sparse_fa_mode()
+        bool    flash          = false;
     };
 
     std::vector<dsv4_mask_entry> masks;
@@ -3401,6 +3492,23 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                 v_all = k_raw;
                 attn_mask = inp_attn->self_kq_mask_swa;
 
+                // ---- Inc 4: hoisted sparse-FA decision (ratio-4) ----
+                // Mirror the sparse_fa gate computed further below so the ratio-4
+                // comp-width note buckets ONLY dense chunks. The sparse-FA read path
+                // (fa_width, index-list padding) grows per ubatch and its sel-padding
+                // gate can flip per ubatch -> it is NOT const-shape and must not be
+                // reused. Dense ratio-4 (<32K, the real workload) IS bucketed/reused.
+                const int64_t pf_n_raw   = k_raw->ne[2];
+                const int64_t pf_top_k   = std::min<int64_t>(hparams.indexer_top_k, nc_idx_pf);
+                const int64_t pf_fa_w    = pf_n_raw + n_comp_visible;
+                const int64_t pf_fa_wp   = GGML_PAD(pf_fa_w, 256);
+                const int     pf_sfa     = dsv4_sparse_fa_mode();
+                const int64_t pf_n_sel   = pf_sfa == 2 ? pf_fa_w : pf_n_raw + pf_top_k;
+                const bool    pf_sel_ok  = (pf_n_sel % 32 == 0) || (pf_fa_wp > pf_fa_w);
+                const bool    pf_sparse  = compress_ratio == 4 && pf_sfa > 0 && n_tokens > 1
+                    && cparams.flash_attn && pf_fa_wp >= 8192 && pf_sel_ok;
+                const bool    r4_bucket  = pf_do_bucket && !pf_sparse;
+
                 // ---- PREFILL read-side width bucketing (Inc 1 + Inc 2) ----
                 // cs_prefill is a strictly PARALLEL n_tokens>1 admission: the decode
                 // const-shape flags (cs_infra_ok / use_const_shape / use_topk_gather) stay
@@ -3568,7 +3676,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                         // (shared across layers) instead of a CPU-filled
                                         // input; note_comp_width() takes over reuse gating.
                                         !dsv4_gpu_masks_disabled()
-                                            ? (get_dsv4_inputs()->note_comp_width(compress_ratio, n_comp_visible),
+                                            ? (get_dsv4_inputs()->note_comp_width_prefill(compress_ratio, n_comp_visible, r4_bucket, nc_idx_pf, DSV4_CS_BUCKET, n_comp_cache - 1, true, pf_sparse, pf_n_raw, hparams.indexer_top_k, pf_sfa, cparams.flash_attn),
                                                get_gpu_comp_mask(nc_idx_pf, compress_ratio))
                                             : get_dsv4_inputs()->add_mask(ctx0,
                                                 dsv4_mask_kind::COMPRESS_CAUSAL,
@@ -3636,10 +3744,13 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                 // (padding already far below the 512 reals) and
                                 // skipped entirely when not bucketing.
                                 if (pf_do_bucket) {
+                                    // Inc 4: carry the bucket (window) + cap (n_comp)
+                                    // so can_reuse recomputes nc_idx_pf; fill_pad_only
+                                    // now derives the visible width from the ubatch.
                                     ggml_tensor * pad_mask = get_dsv4_inputs()->add_mask(ctx0,
                                             dsv4_mask_kind::COMPRESS_PAD,
                                             nc_idx_pf, n_tokens,
-                                            0, n_comp_visible, 0, compress_ratio,
+                                            0, n_comp_cache - 1, DSV4_CS_BUCKET, compress_ratio,
                                             "dsv4_idx_score_pad_mask");
                                     index_scores = ggml_add(ctx0, index_scores, pad_mask);
                                     if (dsv4_cs_prefill_debug()) {
@@ -3682,7 +3793,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                                     && sel_padded_ok;
                                 if (sparse_fa) {
                                     if (!dsv4_gpu_masks_disabled()) {
-                                        get_dsv4_inputs()->note_comp_width(compress_ratio, n_comp_visible);
+                                        get_dsv4_inputs()->note_comp_width_prefill(compress_ratio, n_comp_visible, r4_bucket, nc_idx_pf, DSV4_CS_BUCKET, n_comp_cache - 1, true, pf_sparse, pf_n_raw, hparams.indexer_top_k, pf_sfa, cparams.flash_attn);
                                         comp_mask = get_gpu_comp_mask(nc_idx_pf, compress_ratio);
                                     } else {
                                         comp_mask = get_dsv4_inputs()->add_mask(ctx0,
@@ -3730,7 +3841,7 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
                         if (n_tokens > 1 && !dsv4_gpu_masks_disabled()) {
                             // Prompt-chunk path: GPU-built causal mask (shared
                             // across layers); reuse gated by note_comp_width.
-                            get_dsv4_inputs()->note_comp_width(compress_ratio, n_comp_visible);
+                            get_dsv4_inputs()->note_comp_width_prefill(compress_ratio, n_comp_visible, pf_do_bucket, nc_idx_pf, DSV4_CS_BUCKET, n_comp_cache - 1, false, false, 0, 0, 0, false);
                             comp_mask = get_gpu_comp_mask(nc_idx_pf, compress_ratio);
                         } else {
                             comp_mask = get_dsv4_inputs()->add_mask(ctx0,
