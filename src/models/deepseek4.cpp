@@ -2333,10 +2333,15 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
             if (ubatch.n_seqs > 1) {
                 // Multi-sequence (--parallel N): PRESERVE the KV stream axis so
                 // build_attn_mha splits the batch on k->ne[3]==n_streams instead
-                // of flattening it away (the old 3D reshape dropped the stream
-                // axis -> the stream-axis-dropping reshape crash). get_k already
-                // returns [head_dim, n_head_kv==1, n_kv, n_streams]; keep it 4D.
-                k_cache = ggml_reshape_4d(ctx0, k_cache, n_embd_head_k, 1, k_cache->ne[2], k_cache->ne[3]);
+                // of flattening it away. get_k already returns
+                // [head_dim, n_head_kv==1, n_kv, n_streams] — feed it STRAIGHT into
+                // build_attn_mha (which permutes, not reshapes; strided K is fine,
+                // same as the generic llama attention path). Do NOT ggml_reshape_4d
+                // here: the multi-stream cache view is non-contiguous in the stream
+                // dim whenever n_kv < kv_size (the normal decode case, nb[3] carries
+                // the full kv_size stride), and reshape asserts ggml_is_contiguous.
+                // (The single-seq 3D reshape below is safe only because a size-1
+                // trailing dim is skipped by the contiguity check.)
             } else {
                 // Single-seq ubatch: the cache may still expose ne[3]>1 (reserve
                 // over an init_full multi-stream cache) -> collapse to one stream
