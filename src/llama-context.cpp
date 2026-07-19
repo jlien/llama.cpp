@@ -1252,6 +1252,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf = res->get_gf();
 
+        // Restore the pristine node->src pointers snapshotted at build time before
+        // re-splitting: split_graph mutates node->src to per-copy tensors, and those
+        // copy tensors carry GGML_TENSOR_FLAG_INPUT, so re-splitting a mutated graph
+        // re-registers them and overflows GGML_SCHED_MAX_SPLIT_INPUTS. Restoring lets
+        // split_graph see the original input set, identical to a fresh build.
+        if ((int) prefill_gf_src_pristine.size() == ggml_graph_n_nodes(gf)) {
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    node->src[j] = prefill_gf_src_pristine[i][j];
+                }
+            }
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph (prefill reuse)\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -1275,6 +1289,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        // Snapshot the pristine (pre-split) node->src pointers so a later prefill
+        // reuse of THIS graph can restore them before re-splitting (see reuse branch).
+        prefill_gf_src_pristine.resize(ggml_graph_n_nodes(gf));
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                prefill_gf_src_pristine[i][j] = node->src[j];
+            }
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {

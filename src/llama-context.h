@@ -10,6 +10,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <array>
 #include <map>
 #include <vector>
 
@@ -341,6 +342,11 @@ private:
 
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    // pristine (pre-split) node->src[] snapshot of gf_res_prev's graph, captured
+    // at build time so a reused prefill graph can be re-split without input
+    // overflow (split_graph mutates node->src to per-copy FLAG_INPUT tensors).
+    std::vector<std::array<ggml_tensor *, GGML_MAX_SRC>> prefill_gf_src_pristine;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
