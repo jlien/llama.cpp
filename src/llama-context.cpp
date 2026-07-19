@@ -1236,45 +1236,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else if (can_reuse && prefill_reuse_enable) {
-        // PREFILL topology-reuse pipeline: the graph topology is identical to the
-        // previous ubatch (can_reuse updated only the input memory contexts), so
-        // DO NOT rebuild it - model.build_graph is CPU-serial and starves the GPUs,
-        // the measured cause of the ~3x concurrent-prefill blowup. Reuse the built
-        // graph but re-split it through the scheduler: ggml_backend_sched_reset +
-        // alloc_graph advances sched->cur_copy to the NEXT pipeline copy (the
-        // GGML_SCHED_MAX_COPIES ring) and compute_splits then uses PER-COPY event
-        // waits instead of the full ggml_backend_sched_synchronize barrier, so
-        // consecutive prefill ubatches pipeline across the 4-GPU layer split.
-        //
-        // Safety: re-splitting assigns fresh split-graph uids, so the CUDA backend's
-        // uid fast-path is skipped and ggml_cuda_graph_update_required re-checks node
-        // src data pointers (detecting the rotated copy) - no stale-pointer replay.
-        // Multi-token prefill ubatches also fail ggml_cuda_graph_check_compability
-        // (large MUL_MAT_ID batch), so they execute eagerly with live pointers.
-        // NOTE: do NOT res->reset() here - that would free the graph we are reusing.
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
-
-        gf = res->get_gf();
-
-        // Restore the pristine node->src pointers snapshotted at build time before
-        // re-splitting: split_graph mutates node->src to per-copy tensors, and those
-        // copy tensors carry GGML_TENSOR_FLAG_INPUT, so re-splitting a mutated graph
-        // re-registers them and overflows GGML_SCHED_MAX_SPLIT_INPUTS. Restoring lets
-        // split_graph see the original input set, identical to a fresh build.
-        if ((int) prefill_gf_src_pristine.size() == ggml_graph_n_nodes(gf)) {
-            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-                ggml_tensor * node = ggml_graph_node(gf, i);
-                for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                    node->src[j] = prefill_gf_src_pristine[i][j];
-                }
-            }
-        }
-
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph (prefill reuse)\n", __func__);
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+        // PREFILL pure-replay (opt-in DSV4_PREFILL_REUSE=1). Diagnosis: during
+        // concurrent prefill the 4 GPUs sit 60-70% IDLE (mean util ~25%, ~150W of a
+        // 250W cap) - NOT because of the reuse barrier (the default rebuild path
+        // already rotates cur_copy with no barrier) but because model.build_graph is
+        // CPU-serial and rebuilt once per 512-tok ubatch, starving the GPUs between
+        // ubatches. can_reuse means this ubatch is topology-identical to the
+        // previously built+allocated prefill graph (DSV4_CONSTANT_SHAPE keeps every
+        // prefill ubatch at the same 512-tok shape), so SKIP the rebuild and replay
+        // the existing graph exactly like decode reuse: same scheduler copy + the
+        // existing allocation, one barrier to avoid the write-after-read hazard on
+        // the single shared input-buffer set, set the new inputs, replay. No
+        // re-split (that aborts at ggml-backend.cpp:908 on the pre-allocated
+        // intermediates - a hard no-go), no rebuild. Multi-token prefill fails
+        // ggml_cuda_graph_check_compability so it runs eager with live pointers; the
+        // captured decode graph is untouched. Correctness matches the decode replay
+        // path - only the per-ubatch graph build is elided.
+        if (cparams.pipeline_parallel) {
+            ggml_backend_sched_synchronize(sched.get());
         }
 
         n_reused++;
